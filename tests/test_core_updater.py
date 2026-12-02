@@ -1358,11 +1358,11 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         target = self.root / "antigravity-update"
         target.write_text("#!/usr/bin/env python3\nVERSION = '0.1.0'\n", encoding="utf-8")
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
-        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
-        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        sums_url = "https://github.com/test/repo/releases/download/v9.9.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v9.9.0/antigravity-update"
         release_json = json.dumps(
             {
-                "tag_name": "v0.2.0",
+                "tag_name": "v9.9.0",
                 "assets": [
                     {"name": "SHA256SUMS", "browser_download_url": sums_url},
                     {"name": "antigravity-update", "browser_download_url": bin_url},
@@ -3321,15 +3321,15 @@ class TestSelfUpdate(BaseUpdaterTestCase):
     def test_self_update_success_and_atomic_chmod(self) -> None:
         target = self.root / "antigravity-update"
         target.write_text("#!/usr/bin/env python3\nVERSION = '0.1.0'\n", encoding="utf-8")
-        new_script = b"#!/usr/bin/env python3\nVERSION = '0.2.0'\nprint('ok')\n"
+        new_script = b"#!/usr/bin/env python3\nVERSION = '9.9.0'\nprint('ok')\n"
         new_sha = hashlib.sha256(new_script).hexdigest()
 
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
-        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
-        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        sums_url = "https://github.com/test/repo/releases/download/v9.9.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v9.9.0/antigravity-update"
         release_json = json.dumps(
             {
-                "tag_name": "v0.2.0",
+                "tag_name": "v9.9.0",
                 "assets": [
                     {"name": "SHA256SUMS", "browser_download_url": sums_url},
                     {"name": "antigravity-update", "browser_download_url": bin_url},
@@ -3361,11 +3361,11 @@ class TestSelfUpdate(BaseUpdaterTestCase):
         target.write_bytes(original)
 
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
-        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
-        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        sums_url = "https://github.com/test/repo/releases/download/v9.9.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v9.9.0/antigravity-update"
         release_json = json.dumps(
             {
-                "tag_name": "v0.2.0",
+                "tag_name": "v9.9.0",
                 "assets": [
                     {"name": "SHA256SUMS", "browser_download_url": sums_url},
                     {"name": "antigravity-update", "browser_download_url": bin_url},
@@ -3481,15 +3481,15 @@ class TestSelfUpdate(BaseUpdaterTestCase):
         unrelated_tmp = self.root / ".other-tool.1234.tmp"
         unrelated_tmp.write_bytes(b"keep")
 
-        new_script = b"#!/usr/bin/env python3\nVERSION = '0.2.0'\nprint('ok')\n"
+        new_script = b"#!/usr/bin/env python3\nVERSION = '9.9.0'\nprint('ok')\n"
         new_sha = hashlib.sha256(new_script).hexdigest()
 
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
-        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
-        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        sums_url = "https://github.com/test/repo/releases/download/v9.9.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v9.9.0/antigravity-update"
         release_json = json.dumps(
             {
-                "tag_name": "v0.2.0",
+                "tag_name": "v9.9.0",
                 "assets": [
                     {"name": "SHA256SUMS", "browser_download_url": sums_url},
                     {"name": "antigravity-update", "browser_download_url": bin_url},
@@ -3614,8 +3614,8 @@ class TestSelfUpdate(BaseUpdaterTestCase):
         original = b"#!/usr/bin/env python3\nVERSION = '0.1.0'\n"
         target.write_bytes(original)
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
-        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
-        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        sums_url = "https://github.com/test/repo/releases/download/v9.9.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v9.9.0/antigravity-update"
 
         # _cleanup_stale_self_update_tmps on absent parent is a safe no-op
         cli._cleanup_stale_self_update_tmps(self.root / "no-parent" / "antigravity-update")
@@ -3623,12 +3623,12 @@ class TestSelfUpdate(BaseUpdaterTestCase):
         malformed_releases = (
             ("non_dict", json.dumps(["not-a-dict"]).encode(), "Unexpected GitHub release payload"),
             ("missing_tag", json.dumps({"assets": []}).encode(), "missing tag_name"),
-            ("missing_assets", json.dumps({"tag_name": "v0.2.0"}).encode(), "missing assets list"),
+            ("missing_assets", json.dumps({"tag_name": "v9.9.0"}).encode(), "missing assets list"),
             (
                 "missing_sums_asset",
                 json.dumps(
                     {
-                        "tag_name": "v0.2.0",
+                        "tag_name": "v9.9.0",
                         "assets": [{"name": "antigravity-update", "browser_download_url": bin_url}],
                     }
                 ).encode(),
@@ -3638,7 +3638,7 @@ class TestSelfUpdate(BaseUpdaterTestCase):
                 "missing_script_asset",
                 json.dumps(
                     {
-                        "tag_name": "v0.2.0",
+                        "tag_name": "v9.9.0",
                         "assets": [{"name": "SHA256SUMS", "browser_download_url": sums_url}],
                     }
                 ).encode(),
@@ -3662,7 +3662,7 @@ class TestSelfUpdate(BaseUpdaterTestCase):
         bad_sha = hashlib.sha256(bad_bytes).hexdigest()
         release_json = json.dumps(
             {
-                "tag_name": "v0.2.0",
+                "tag_name": "v9.9.0",
                 "assets": [
                     {"name": "SHA256SUMS", "browser_download_url": sums_url},
                     {"name": "antigravity-update", "browser_download_url": bin_url},
@@ -3692,14 +3692,14 @@ class TestSelfUpdate(BaseUpdaterTestCase):
         original = b"#!/usr/bin/env python3\nVERSION = '0.1.0'\n"
         target.write_bytes(original)
 
-        new_script = b"#!/usr/bin/env python3\nVERSION = '0.2.0'\n"
+        new_script = b"#!/usr/bin/env python3\nVERSION = '9.9.0'\n"
         new_sha = hashlib.sha256(new_script).hexdigest()
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
-        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
-        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        sums_url = "https://github.com/test/repo/releases/download/v9.9.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v9.9.0/antigravity-update"
         release_json = json.dumps(
             {
-                "tag_name": "v0.2.0",
+                "tag_name": "v9.9.0",
                 "assets": [
                     {"name": "SHA256SUMS", "browser_download_url": sums_url},
                     {"name": "antigravity-update", "browser_download_url": bin_url},

@@ -3,7 +3,7 @@
 ## Supported versions
 
 Only the latest published release is supported with security updates. If you are
-using an older release, upgrade to the latest `v0.1.x` release or newer.
+using an older release, upgrade to the latest published release.
 
 ## Reporting a vulnerability
 
