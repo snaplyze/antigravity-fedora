@@ -12,27 +12,107 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: upstream-smoke-test
-  cancel-in-progress: true
+  group: upstream-smoke-test-${{ github.event_name }}-${{ inputs.resolve_only == true }}
+  cancel-in-progress: false
 
 jobs:
   smoke-test:
+    name: Upstream smoke test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
 
       - name: Run upstream smoke test
+        id: smoke
         env:
           RESOLVE_ONLY: ${{ inputs.resolve_only }}
         run: |
+          set -o pipefail
           args=()
           if [[ "${RESOLVE_ONLY}" == "true" ]]; then
             args+=(--resolve-only)
           fi
-          python3 .github/scripts/upstream-smoke-test.py "${args[@]}"
+          python .github/scripts/upstream-smoke-test.py "${args[@]}" 2>&1 | tee "${RUNNER_TEMP}/smoke-output.txt"
+
+      - name: Publish step summary
+        if: always()
+        env:
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          RESOLVE_ONLY: ${{ inputs.resolve_only }}
+        run: |
+          mode="full"
+          if [[ "${RESOLVE_ONLY}" == "true" ]]; then
+            mode="resolve-only"
+          fi
+          {
+            echo "## Upstream Smoke Test"
+            echo ""
+            echo "- **Event:** \`${GITHUB_EVENT_NAME}\`"
+            echo "- **Mode:** \`${mode}\`"
+            echo "- **Outcome:** \`${SMOKE_OUTCOME}\`"
+            echo ""
+            if [[ -s "${RUNNER_TEMP}/smoke-output.txt" ]]; then
+              echo '~~~~text'
+              cat "${RUNNER_TEMP}/smoke-output.txt"
+              echo '~~~~'
+            else
+              echo "_No output captured._"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  notify-schedule-failure:
+    name: Manage scheduled failure issue
+    needs: smoke-test
+    if: always() && github.event_name == 'schedule' && (needs.smoke-test.result == 'failure' || needs.smoke-test.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Update upstream breakage issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SMOKE_RESULT: ${{ needs.smoke-test.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          label="upstream-breakage"
+          open_issues="$(gh issue list --state open --label "$label" --limit 10 --json number --jq '.[].number')"
+
+          if [[ "$SMOKE_RESULT" == "failure" ]]; then
+            existing="${open_issues%%$'\n'*}"
+            if [[ -n "$existing" ]]; then
+              gh issue comment "$existing" \
+                --body "Scheduled upstream smoke test failed again: ${RUN_URL}"
+            else
+              gh label create "$label" \
+                --force \
+                --color "d93f0b" \
+                --description "Scheduled upstream smoke test failure"
+              gh issue create \
+                --title "Scheduled upstream smoke test failed" \
+                --label "$label" \
+                --body "The scheduled upstream smoke test failed. See the workflow run for details: ${RUN_URL}"
+            fi
+          elif [[ "$SMOKE_RESULT" == "success" && -n "$open_issues" ]]; then
+            while IFS= read -r issue_number; do
+              [[ -z "$issue_number" ]] && continue
+              gh issue close "$issue_number" \
+                --reason completed \
+                --comment "Scheduled upstream smoke test recovered: ${RUN_URL}"
+            done <<< "$open_issues"
+          fi

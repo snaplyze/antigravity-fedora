@@ -18,9 +18,12 @@ Antigravity Fedora is designed around four constraints:
 
 `install.sh` and `uninstall.sh` are small bootstrapping wrappers.
 
-- `install.sh` uses a sibling `antigravity-update` from a clone when available.
-  Otherwise it downloads the CLI and `SHA256SUMS` from the latest GitHub
-  Release, verifies the checksum, installs the CLI in `~/.local/bin`, and runs
+- `install.sh` is published as a GitHub Release asset (and covered by
+  `SHA256SUMS`), so the canonical remote one-liner fetches it from GitHub
+  Releases rather than a mutable branch. When invoked from a clone, `install.sh`
+  uses the sibling `antigravity-update`; otherwise it resolves the latest
+  release tag, downloads `antigravity-update` and `SHA256SUMS` over HTTPS,
+  verifies the checksum, installs the CLI in `~/.local/bin`, and runs
   `antigravity-update install`. `--dry-run` never persists the downloaded CLI.
 - `uninstall.sh` prefers the installed CLI in `~/.local/bin`, then a sibling CLI
   from a clone, then an `antigravity-update` found on `PATH`. If none exists, it
@@ -101,14 +104,28 @@ terminal. Automatic installation is opt-in via
   they contain user-specific data.
 - Legacy system cleanup is the only path that may invoke `sudo`, and it always
   shows the exact commands first.
+- CI, CodeQL, release, and smoke-test workflows use top-level `permissions: {}`
+  with minimal job-level permissions, 40-hex commit SHA pins on every action,
+  `persist-credentials: false` on checkouts, and hash-pinned Python dev/CI
+  dependencies (`pip install --require-hashes`).
 
 ## Release flow
 
-The release workflow is described in [RELEASING.md](RELEASING.md). In short: a
-version tag triggers checks, tests, asset staging, and a GitHub Release containing
-`antigravity-update` and `SHA256SUMS`. When bootstrapping remotely, `install.sh`
-downloads `antigravity-update` and `SHA256SUMS` from the latest GitHub Release
-(or `ANTIGRAVITY_RELEASE_BASE_URL`), never a mutable branch copy of the CLI.
+The release workflow is described in [RELEASING.md](RELEASING.md). In short:
+
+1. A semantic version tag (`v[0-9]+.[0-9]+.[0-9]+`) triggers a read-only
+   `verify` matrix across Python `3.10`–`3.14` that installs hash-pinned
+   dependencies (`--require-hashes`), checks `origin/main` ancestry, `VERSION`,
+   and a dated `CHANGELOG.md` entry, runs `make check`, and dry-runs asset
+   staging.
+2. Only after `verify` succeeds does the serialized `publish` job
+   (`contents: write`, `concurrency: release`) stage `antigravity-update`,
+   `install.sh`, and `SHA256SUMS`, upload them to a draft GitHub Release
+   (`--draft --verify-tag`), verify all three assets, and atomically promote the
+   release to `Latest` (`gh release edit --draft=false --latest`).
+3. Remote bootstrapping downloads `install.sh`, `antigravity-update`, and
+   `SHA256SUMS` from GitHub Releases (or `ANTIGRAVITY_RELEASE_BASE_URL`), never
+   a mutable branch copy.
 
 ## Testing
 
