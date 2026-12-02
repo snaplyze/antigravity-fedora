@@ -67,7 +67,7 @@ _SNAPSHOT_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", ".ruff_cache"})
 
 
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
     assert isinstance(data, dict), f"{path} did not parse to a YAML mapping"
     return data
