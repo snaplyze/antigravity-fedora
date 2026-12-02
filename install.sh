@@ -72,9 +72,9 @@ if [[ -n "${ANTIGRAVITY_RELEASE_BASE_URL:-}" ]]; then
     while [[ "$BASE_URL" == */ ]]; do
         BASE_URL="${BASE_URL%/}"
     done
-    base_url_re='^https://[^[:space:]/]+(/[^[:space:]]*)?$'
+    base_url_re='^https://(\[[0-9A-Fa-f:]+\]|[^[:space:][:cntrl:]/?#@:]+)(:[0-9]+)?(/[^[:space:][:cntrl:]?#]*)?$'
     if [[ ! "$BASE_URL" =~ $base_url_re ]]; then
-        echo "Error: ANTIGRAVITY_RELEASE_BASE_URL must be a valid https:// URL without spaces." >&2
+        echo "Error: ANTIGRAVITY_RELEASE_BASE_URL must be a valid https:// URL without spaces, query, or fragment." >&2
         exit 1
     fi
 fi
@@ -95,7 +95,7 @@ trap 'exit 143' TERM
 
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+    SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
 fi
 
 SOURCE_CLI=""
@@ -111,6 +111,7 @@ else
 
     curl_opts=(
         -fsSL
+        --globoff
         --proto '=https'
         --proto-redir '=https'
         --tlsv1.2
@@ -127,17 +128,23 @@ else
         while [[ "$effective_url" == */ ]]; do
             effective_url="${effective_url%/}"
         done
-        tag_re='^https://[^[:space:]/]+/[^[:space:]/]+/[^[:space:]/]+/releases/tag/([^[:space:]/]+)$'
+        tag_re='^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/tag/([^[:space:][:cntrl:]/]+)$'
         if [[ ! "$effective_url" =~ $tag_re ]]; then
             echo "Error: Could not resolve latest release tag from ${latest_url} (got '${effective_url}')." >&2
             exit 1
         fi
-        tag="${BASH_REMATCH[1]}"
+        resolved_owner="${BASH_REMATCH[1]}"
+        resolved_repo="${BASH_REMATCH[2]}"
+        tag="${BASH_REMATCH[3]}"
+        if [[ "${resolved_owner,,}/${resolved_repo,,}" != "${REPO,,}" ]]; then
+            echo "Error: Release redirect target '${resolved_owner}/${resolved_repo}' does not match '${REPO}'." >&2
+            exit 1
+        fi
         if [[ "$tag" == "." || "$tag" == ".." ]]; then
             echo "Error: Resolved release tag '${tag}' is invalid." >&2
             exit 1
         fi
-        BASE_URL="${effective_url%/releases/tag/*}/releases/download/${tag}"
+        BASE_URL="https://github.com/${resolved_owner}/${resolved_repo}/releases/download/${tag}"
     fi
 
     TMP_DIR="$(mktemp -d)"
@@ -146,13 +153,13 @@ else
         -o "$TMP_DIR/SHA256SUMS" \
         -- "${BASE_URL}/antigravity-update" "${BASE_URL}/SHA256SUMS"
 
-    checksum_line="$(grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?antigravity-update$' "$TMP_DIR/SHA256SUMS" | head -n 1 || true)"
+    checksum_line="$(grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?antigravity-update$' -- "$TMP_DIR/SHA256SUMS" | head -n 1 || true)"
     if [[ -z "$checksum_line" ]]; then
         echo "Error: SHA256SUMS does not contain a valid entry for antigravity-update." >&2
         exit 1
     fi
 
-    if ! printf '%s\n' "$checksum_line" | (cd "$TMP_DIR" && sha256sum -c --strict --status -); then
+    if ! printf '%s\n' "$checksum_line" | (cd -- "$TMP_DIR" && sha256sum -c --strict --status -); then
         echo "Error: SHA-256 verification failed for downloaded antigravity-update." >&2
         exit 1
     fi
@@ -173,7 +180,7 @@ else
     mkdir -p -- "$TARGET_DIR"
 
     if [[ ! "$SOURCE_CLI" -ef "$TARGET_CLI" ]]; then
-        STAGE_CLI="$(mktemp "$TARGET_DIR/.antigravity-update.tmp.XXXXXX")"
+        STAGE_CLI="$(mktemp -- "$TARGET_DIR/.antigravity-update.tmp.XXXXXX")"
         cp -- "$SOURCE_CLI" "$STAGE_CLI"
         chmod 0755 -- "$STAGE_CLI"
         mv -f -- "$STAGE_CLI" "$TARGET_CLI"

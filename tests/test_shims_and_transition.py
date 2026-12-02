@@ -64,8 +64,12 @@ def _cli_subcommand_help(subcommand: str) -> str:
     return buf.getvalue()
 
 
-def _assert_strict_curl_flags(tc: unittest.TestCase, argv: list[str]) -> None:
+def _assert_strict_curl_flags(tc: unittest.TestCase, call: dict[str, object]) -> None:
+    argv = call["argv"]
+    urls = call["urls"]
+    assert isinstance(argv, list) and isinstance(urls, list)
     tc.assertIn("-fsSL", argv)
+    tc.assertIn("--globoff", argv)
     tc.assertIn("--tlsv1.2", argv)
     tc.assertIn("--", argv)
     for flag, expected in (
@@ -84,6 +88,9 @@ def _assert_strict_curl_flags(tc: unittest.TestCase, argv: list[str]) -> None:
     for idx, token in enumerate(argv):
         if token in ("-o", "--output"):
             tc.assertLess(idx, sep_idx, f"{token} must appear before '--' in {argv!r}")
+    after_sep = argv[sep_idx + 1 :]
+    tc.assertTrue(after_sep, f"Expected URLs strictly after '--' in {argv!r}")
+    tc.assertEqual(after_sep, urls, f"All URLs must appear strictly after '--' in {argv!r}")
 
 
 class TestInstallShim(ShimTestCase):
@@ -152,7 +159,7 @@ class TestInstallShim(ShimTestCase):
 
         calls = self.read_curl_calls()
         self.assertEqual(len(calls), 1)
-        _assert_strict_curl_flags(self, calls[0]["argv"])
+        _assert_strict_curl_flags(self, calls[0])
         self.assertIn("--fail-early", calls[0]["argv"])
         self.assertEqual(
             calls[0]["urls"],
@@ -272,6 +279,12 @@ class TestInstallShim(ShimTestCase):
             "file:///tmp/release",
             "https://",
             "https:///path",
+            "https://?",
+            "https://#",
+            "https://:443",
+            "https://@",
+            "https://releases.example.test/v1?q=1",
+            "https://releases.example.test/v1#frag",
             "https://releases.example.test/v1 2",
             "-o/tmp/pwn",
             "///",
@@ -319,9 +332,9 @@ class TestInstallShim(ShimTestCase):
             ),
             (
                 "custom-org/custom.repo",
-                "https://github.com/custom-org/custom.repo/releases/tag/v2.0.0/?tab=readme#top",
+                "https://github.com/Custom-Org/Custom.Repo/releases/tag/v2.0.0/?tab=readme#top",
                 "https://github.com/custom-org/custom.repo/releases/latest",
-                "https://github.com/custom-org/custom.repo/releases/download/v2.0.0",
+                "https://github.com/Custom-Org/Custom.Repo/releases/download/v2.0.0",
             ),
         )
         for repo, latest_url, expected_latest, expected_base in cases:
@@ -341,12 +354,12 @@ class TestInstallShim(ShimTestCase):
                 self.assertEqual(len(calls), 2)
 
                 resolve_call, download_call = calls
-                _assert_strict_curl_flags(self, resolve_call["argv"])
+                _assert_strict_curl_flags(self, resolve_call)
                 self.assertEqual(resolve_call["write_out"], "%{url_effective}")
                 self.assertEqual(resolve_call["outputs"], ["/dev/null"])
                 self.assertEqual(resolve_call["urls"], [expected_latest])
 
-                _assert_strict_curl_flags(self, download_call["argv"])
+                _assert_strict_curl_flags(self, download_call)
                 self.assertIn("--fail-early", download_call["argv"])
                 self.assertEqual(
                     download_call["urls"],
@@ -370,6 +383,10 @@ class TestInstallShim(ShimTestCase):
             ("https://github.com/snaplyze/antigravity-fedora/releases", False),
             ("https://github.com/snaplyze/antigravity-fedora/releases/tag/..", False),
             ("https://github.com/snaplyze/antigravity-fedora/releases/tag/.", False),
+            ("https://evil.example/snaplyze/antigravity-fedora/releases/tag/v1.0.0", False),
+            ("https://github.com@evil.example/snaplyze/antigravity-fedora/releases/tag/v1.0.0", False),
+            ("https://github.com/../evil/releases/tag/v1.0.0", False),
+            ("https://github.com/other/repo/releases/tag/v1.0.0", False),
             ("https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.0.0", True),
         )
         for latest_url, fail_latest in cases:
@@ -382,6 +399,20 @@ class TestInstallShim(ShimTestCase):
                 self.assertEqual(len(self.read_curl_calls()), 1)
                 self.assertFalse(self.record.exists())
                 self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_staging_cleanup_removes_temp_file_on_move_failure(self) -> None:
+        clone_dir = self.root / "clone-stage-fail"
+        clone_dir.mkdir()
+        shutil.copy2(INSTALL_SH, clone_dir / "install.sh")
+        write_stub_cli(clone_dir / "antigravity-update", "stage-fail")
+
+        target_bin_dir = self.home / ".local" / "bin"
+        (target_bin_dir / "antigravity-update").mkdir(parents=True)
+
+        res = self.run_shim(clone_dir / "install.sh", ["--mode", "app", "-y"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(self.record.exists())
+        self.assertEqual([p.name for p in target_bin_dir.iterdir()], ["antigravity-update"])
 
 
 class TestUninstallShim(ShimTestCase):
@@ -449,7 +480,7 @@ class TestUninstallShim(ShimTestCase):
 
         calls = self.read_curl_calls()
         self.assertEqual(len(calls), 1)
-        _assert_strict_curl_flags(self, calls[0]["argv"])
+        _assert_strict_curl_flags(self, calls[0])
         self.assertIn("--fail-early", calls[0]["argv"])
 
     def test_base_url_override_takes_precedence_over_installed_local_bin_and_sibling(self) -> None:
@@ -479,7 +510,7 @@ class TestUninstallShim(ShimTestCase):
 
         calls = self.read_curl_calls()
         self.assertEqual(len(calls), 1)
-        _assert_strict_curl_flags(self, calls[0]["argv"])
+        _assert_strict_curl_flags(self, calls[0])
         self.assertIn("--fail-early", calls[0]["argv"])
         self.assertEqual(
             calls[0]["urls"],
@@ -545,6 +576,12 @@ class TestUninstallShim(ShimTestCase):
             "file:///tmp/release",
             "https://",
             "https:///path",
+            "https://?",
+            "https://#",
+            "https://:443",
+            "https://@",
+            "https://releases.example.test/v1?q=1",
+            "https://releases.example.test/v1#frag",
             "https://releases.example.test/v1 2",
             "-o/tmp/pwn",
         )
@@ -592,7 +629,7 @@ class TestUninstallShim(ShimTestCase):
         self.assertEqual(len(calls), 2)
 
         resolve_call, download_call = calls
-        _assert_strict_curl_flags(self, resolve_call["argv"])
+        _assert_strict_curl_flags(self, resolve_call)
         self.assertEqual(resolve_call["write_out"], "%{url_effective}")
         self.assertEqual(resolve_call["outputs"], ["/dev/null"])
         self.assertEqual(
@@ -600,7 +637,7 @@ class TestUninstallShim(ShimTestCase):
             ["https://github.com/snaplyze/antigravity-fedora/releases/latest"],
         )
 
-        _assert_strict_curl_flags(self, download_call["argv"])
+        _assert_strict_curl_flags(self, download_call)
         self.assertIn("--fail-early", download_call["argv"])
         self.assertEqual(
             download_call["urls"],
@@ -624,6 +661,11 @@ class TestUninstallShim(ShimTestCase):
         cases = (
             ("https://github.com/snaplyze/antigravity-fedora/releases", False),
             ("https://github.com/snaplyze/antigravity-fedora/releases/tag/..", False),
+            ("https://github.com/snaplyze/antigravity-fedora/releases/tag/.", False),
+            ("https://evil.example/snaplyze/antigravity-fedora/releases/tag/v1.0.0", False),
+            ("https://github.com@evil.example/snaplyze/antigravity-fedora/releases/tag/v1.0.0", False),
+            ("https://github.com/../evil/releases/tag/v1.0.0", False),
+            ("https://github.com/other/repo/releases/tag/v1.0.0", False),
             ("https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.0.0", True),
         )
         for latest_url, fail_latest in cases:

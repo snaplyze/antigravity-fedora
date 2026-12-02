@@ -356,7 +356,8 @@ while i < len(argv):
     elif tok.startswith("-"):
         pass
     else:
-        urls.append(tok)
+        sys.stderr.write(f"mock curl: positional URL before '--' rejected: {{tok}}\\n")
+        sys.exit(2)
     i += 1
 
 with LOG_PATH.open("a", encoding="utf-8") as fh:
