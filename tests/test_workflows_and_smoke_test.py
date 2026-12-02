@@ -984,10 +984,21 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         ide_sha_override: str | None = None,
         head_405_urls: set[str] | None = None,
         fail_urls: dict[str, int] | None = None,
+        hub_tarball: bytes | None = None,
+        ide_tarball: bytes | None = None,
+        omit_content_length_urls: set[str] | None = None,
+        on_request: Any | None = None,
     ):
+        import threading
+
         head_405 = head_405_urls or set()
         failures = fail_urls or {}
+        omit_cl = omit_content_length_urls or set()
+        hub_bytes = self.hub_tarball if hub_tarball is None else hub_tarball
+        ide_bytes = self.ide_tarball if ide_tarball is None else ide_tarball
+        ide_sha = ide_sha_override or hashlib.sha256(ide_bytes).hexdigest()
         calls: list[tuple[str, str, str | None]] = []
+        calls_lock = threading.Lock()
 
         json_routes = {
             cli.HUB_RELEASES_URL: json.dumps(
@@ -999,28 +1010,32 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
             cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64"): json.dumps(
                 {
                     "url": self.ide_x64_url,
-                    "sha256hash": ide_sha_override or self.ide_sha256,
+                    "sha256hash": ide_sha,
                 }
             ).encode("utf-8"),
             cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-arm64"): json.dumps(
                 {
                     "url": self.ide_arm64_url,
-                    "sha256hash": self.ide_sha256,
+                    "sha256hash": ide_sha,
                 }
             ).encode("utf-8"),
         }
         tarball_routes = {
-            self.hub_x64_url: self.hub_tarball,
-            self.hub_arm64_url: self.hub_tarball,
-            self.ide_x64_url: self.ide_tarball,
-            self.ide_arm64_url: self.ide_tarball,
+            self.hub_x64_url: hub_bytes,
+            self.hub_arm64_url: hub_bytes,
+            self.ide_x64_url: ide_bytes,
+            self.ide_arm64_url: ide_bytes,
         }
 
         def fake_urlopen(req: Any, timeout: int = 30, context: Any = None) -> FakeResponse:
             url = req.full_url
             method = req.get_method()
             range_hdr = req.get_header("Range")
-            calls.append((method, url, range_hdr))
+            with calls_lock:
+                calls.append((method, url, range_hdr))
+
+            if on_request is not None:
+                on_request(method, url, range_hdr)
 
             if url in failures:
                 raise urllib.error.HTTPError(
@@ -1048,10 +1063,11 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
                         status=206,
                         headers={"Content-Length": "1"},
                     )
+                headers = {} if url in omit_cl else {"Content-Length": str(len(data))}
                 return FakeResponse(
                     data,
                     status=200,
-                    headers={"Content-Length": str(len(data))},
+                    headers=headers,
                 )
 
             raise AssertionError(f"Unexpected URL requested: {method} {url}")
@@ -1068,10 +1084,13 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertIn("[PASS] app:", output)
         self.assertIn("[PASS] ide:", output)
+        self.assertLess(output.index("[PASS] app:"), output.index("[PASS] ide:"))
         self.assertIn(("HEAD", self.hub_arm64_url, None), calls)
         self.assertIn(("HEAD", self.ide_arm64_url, None), calls)
         self.assertIn(("GET", self.hub_x64_url, None), calls)
         self.assertIn(("GET", self.ide_x64_url, None), calls)
+        self.assertEqual(sum(1 for _, u, _ in calls if u == cli.HUB_RELEASES_URL), 1)
+        self.assertEqual(sum(1 for _, u, _ in calls if u == cli.IDE_RELEASES_URL), 1)
 
     def test_resolve_only_and_http_405_range_fallback(self) -> None:
         urlopen, calls = self._make_mock_urlopen(
@@ -1090,9 +1109,12 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertIn("[PASS] app:", output)
         self.assertIn("[PASS] ide:", output)
+        self.assertLess(output.index("[PASS] app:"), output.index("[PASS] ide:"))
         self.assertIn("(resolve-only)", output)
         self.assertIn(("GET", self.hub_arm64_url, "bytes=0-0"), calls)
         self.assertIn(("GET", self.ide_x64_url, "bytes=0-0"), calls)
+        self.assertEqual(sum(1 for _, u, _ in calls if u == cli.HUB_RELEASES_URL), 1)
+        self.assertEqual(sum(1 for _, u, _ in calls if u == cli.IDE_RELEASES_URL), 1)
         # Ensure no full tarball GET occurred.
         full_tarball_gets = [
             (m, u)
@@ -1100,6 +1122,268 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
             if m == "GET" and u.endswith(".tar.gz") and r is None
         ]
         self.assertEqual(full_tarball_gets, [])
+
+    def test_releases_endpoints_fetched_once_per_variant(self) -> None:
+        metadata_urls = {
+            cli.HUB_RELEASES_URL,
+            cli.IDE_RELEASES_URL,
+            cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64"),
+            cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-arm64"),
+        }
+        for argv in (["--variant", "all"], ["--variant", "all", "--resolve-only"]):
+            with self.subTest(argv=argv):
+                urlopen, calls = self._make_mock_urlopen()
+                buf = io.StringIO()
+                rc = smoke_test.main(argv, urlopen=urlopen, out=buf, cli=cli)
+                self.assertEqual(rc, 0, buf.getvalue())
+
+                meta_calls = [u for _, u, _ in calls if u in metadata_urls]
+                self.assertEqual(len(meta_calls), 4, meta_calls)
+                self.assertEqual(meta_calls.count(cli.HUB_RELEASES_URL), 1)
+                self.assertEqual(meta_calls.count(cli.IDE_RELEASES_URL), 1)
+                self.assertEqual(
+                    meta_calls.count(cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")),
+                    1,
+                )
+                self.assertEqual(
+                    meta_calls.count(cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-arm64")),
+                    1,
+                )
+
+    def test_open_url_supports_method_and_extra_headers(self) -> None:
+        seen_requests: list[Any] = []
+
+        def fake_urlopen(req: Any, timeout: int = 30, context: Any = None) -> FakeResponse:
+            seen_requests.append(req)
+            return FakeResponse(b"x", status=206)
+
+        with cli._open_url(
+            "https://example.com/archive.tar.gz",
+            urlopen=fake_urlopen,
+            accept="application/octet-stream",
+            method="GET",
+            extra_headers={"Range": "bytes=0-0"},
+        ) as resp:
+            self.assertEqual(resp.status, 206)
+
+        self.assertEqual(len(seen_requests), 1)
+        req = seen_requests[0]
+        self.assertEqual(req.get_method(), "GET")
+        self.assertEqual(req.get_header("User-agent"), f"antigravity-update/{cli.VERSION}")
+        self.assertEqual(req.get_header("Accept"), "application/octet-stream")
+        self.assertEqual(req.get_header("Range"), "bytes=0-0")
+
+        with cli._open_url(
+            "https://example.com/archive.tar.gz",
+            urlopen=fake_urlopen,
+            method="HEAD",
+        ) as resp:
+            self.assertEqual(resp.status, 206)
+        self.assertEqual(len(seen_requests), 2)
+        self.assertEqual(seen_requests[1].get_method(), "HEAD")
+
+    def test_resolve_upstream_for_machines_edge_cases(self) -> None:
+        urlopen_never, calls_never = self._make_mock_urlopen()
+        self.assertEqual(
+            cli.resolve_upstream_for_machines("app", (), urlopen=urlopen_never),
+            {},
+        )
+        self.assertEqual(calls_never, [])
+
+        with self.assertRaises(cli.UpdaterError):
+            cli.resolve_upstream_for_machines("app", ("riscv64",), urlopen=urlopen_never)
+        with self.assertRaises(cli.UpdaterError):
+            cli.resolve_upstream_for_machines("invalid", ("x86_64",), urlopen=urlopen_never)
+        self.assertEqual(calls_never, [])
+
+        urlopen_dup, calls_dup = self._make_mock_urlopen()
+        dup_res = cli.resolve_upstream_for_machines(
+            "ide", ("x86_64", "x86_64"), urlopen=urlopen_dup
+        )
+        self.assertEqual(list(dup_res.keys()), ["x86_64"])
+        self.assertEqual(
+            [url for _m, url, _r in calls_dup].count(cli.IDE_RELEASES_URL), 1
+        )
+        self.assertEqual(
+            [url for _m, url, _r in calls_dup].count(
+                cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+            ),
+            1,
+        )
+
+        urlopen_nodl, calls_nodl = self._make_mock_urlopen()
+        nodl_res = cli.resolve_upstream_for_machines(
+            "ide", ("x86_64", "aarch64"), urlopen=urlopen_nodl, include_download=False
+        )
+        self.assertEqual(list(nodl_res.keys()), ["x86_64", "aarch64"])
+        self.assertEqual(nodl_res["x86_64"].url, "")
+        self.assertEqual(nodl_res["aarch64"].url, "")
+        self.assertEqual([url for _m, url, _r in calls_nodl], [cli.IDE_RELEASES_URL])
+
+    def test_probe_url_reachable_rejects_https_to_http_redirect_downgrade(self) -> None:
+        import email.message
+        import urllib.request
+        import urllib.response
+        from unittest import mock
+
+        redirect_headers = email.message.Message()
+        redirect_headers["Location"] = "http://insecure.example.com/Antigravity.tar.gz"
+        redirect_methods: list[str] = []
+
+        def fake_https_redirect(_self: Any, req: Any) -> Any:
+            redirect_methods.append(req.get_method())
+            resp = urllib.response.addinfourl(
+                io.BytesIO(b""),
+                redirect_headers,
+                "https://example.com/start",
+                code=302,
+            )
+            resp.msg = "Found"
+            return resp
+
+        with mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_redirect):
+            with self.assertRaises(cli.UpdaterError) as ctx:
+                smoke_test.probe_url_reachable(cli, "https://example.com/start")
+        self.assertIn("Refusing non-HTTPS URL", str(ctx.exception))
+        self.assertEqual(redirect_methods, ["HEAD"])
+
+        # Also prove 405 HEAD -> Range GET fallback rejects HTTPS->HTTP downgrade.
+        def fake_head_405_then_redirect(_self: Any, req: Any) -> Any:
+            if req.get_method() == "HEAD":
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    405,
+                    "Method Not Allowed",
+                    email.message.Message(),
+                    io.BytesIO(b""),
+                )
+            return fake_https_redirect(_self, req)
+
+        with mock.patch.object(
+            urllib.request.HTTPSHandler, "https_open", fake_head_405_then_redirect
+        ):
+            with self.assertRaises(cli.UpdaterError) as fallback_ctx:
+                smoke_test.probe_url_reachable(cli, "https://example.com/start")
+        self.assertIn("Refusing non-HTTPS URL", str(fallback_ctx.exception))
+
+        # Direct non-HTTPS URL and unexpected HTTP status also raise UpdaterError.
+        with self.assertRaises(cli.UpdaterError) as http_ctx:
+            smoke_test.probe_url_reachable(cli, "http://insecure.example.com/file.tar.gz")
+        self.assertIn("Refusing non-HTTPS URL", str(http_ctx.exception))
+
+        with self.assertRaises(cli.UpdaterError) as status_ctx:
+            smoke_test.probe_url_reachable(
+                cli,
+                "https://example.com/no-content",
+                urlopen=lambda _req, timeout=30, context=None: FakeResponse(b"", status=204),
+            )
+        self.assertIn("Unexpected HTTP status 204", str(status_ctx.exception))
+
+    def test_missing_binary_in_extracted_bundle_fails(self) -> None:
+        bad_hub = build_hub_tarball(binary_name="wrong-hub-bin", nested_icon=True)
+        bad_ide = build_ide_tarball(binary_name="wrong-ide-bin")
+
+        for variant, expected_bin in (
+            ("app", cli.VARIANTS["app"].binary_name),
+            ("ide", cli.VARIANTS["ide"].binary_name),
+        ):
+            with self.subTest(variant=variant):
+                urlopen, _ = self._make_mock_urlopen(
+                    hub_tarball=bad_hub,
+                    ide_tarball=bad_ide,
+                )
+                buf = io.StringIO()
+                rc = smoke_test.main(["--variant", variant], urlopen=urlopen, out=buf, cli=cli)
+                output = buf.getvalue()
+                self.assertEqual(rc, 1)
+                self.assertIn(f"[FAIL] {variant}:", output)
+                self.assertIn(f"missing binary {expected_bin}", output)
+
+    def test_content_length_requirement_driven_by_release_sha256(self) -> None:
+        # IDE provides SHA-256, so missing Content-Length still succeeds.
+        ide_urlopen, _ = self._make_mock_urlopen(omit_content_length_urls={self.ide_x64_url})
+        ide_buf = io.StringIO()
+        self.assertEqual(
+            smoke_test.main(["--variant", "ide"], urlopen=ide_urlopen, out=ide_buf, cli=cli),
+            0,
+            ide_buf.getvalue(),
+        )
+
+        # App lacks SHA-256, so missing Content-Length must fail.
+        app_urlopen, _ = self._make_mock_urlopen(omit_content_length_urls={self.hub_x64_url})
+        app_buf = io.StringIO()
+        self.assertEqual(
+            smoke_test.main(["--variant", "app"], urlopen=app_urlopen, out=app_buf, cli=cli),
+            1,
+        )
+        self.assertIn("Missing Content-Length", app_buf.getvalue())
+
+    def test_parallel_variants_and_intra_variant_concurrency_with_deterministic_output(self) -> None:
+        import threading
+
+        # 1. Cross-variant parallelism + deterministic stdout ordering even when ide finishes first.
+        variant_barrier = threading.Barrier(2, timeout=5.0)
+        ide_done = threading.Event()
+        ide_fetches = 0
+        ide_lock = threading.Lock()
+
+        def on_cross_variant(method: str, url: str, _range_hdr: str | None) -> None:
+            nonlocal ide_fetches
+            if url in (cli.HUB_RELEASES_URL, cli.IDE_RELEASES_URL):
+                variant_barrier.wait()
+            elif url == self.hub_x64_url and method == "GET":
+                self.assertTrue(ide_done.wait(timeout=5.0), "IDE did not finish before app")
+            elif url in (self.ide_x64_url, self.ide_arm64_url):
+                with ide_lock:
+                    ide_fetches += 1
+                    if ide_fetches == 2:
+                        ide_done.set()
+
+        urlopen, _ = self._make_mock_urlopen(on_request=on_cross_variant)
+        buf = io.StringIO()
+        rc = smoke_test.main(["--variant", "all"], urlopen=urlopen, out=buf, cli=cli)
+        lines = buf.getvalue().splitlines()
+
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(lines[0].startswith("[PASS] app:"), lines)
+        self.assertTrue(lines[1].startswith("[PASS] ide:"), lines)
+
+        # 2. Intra-variant parallelism: probe(aarch64) runs concurrently with download(x86_64).
+        intra_barrier = threading.Barrier(2, timeout=5.0)
+
+        def on_intra_variant(method: str, url: str, _range_hdr: str | None) -> None:
+            if (method == "HEAD" and url == self.hub_arm64_url) or (
+                method == "GET" and url == self.hub_x64_url
+            ):
+                intra_barrier.wait()
+
+        intra_urlopen, _ = self._make_mock_urlopen(on_request=on_intra_variant)
+        intra_buf = io.StringIO()
+        self.assertEqual(
+            smoke_test.main(["--variant", "app"], urlopen=intra_urlopen, out=intra_buf, cli=cli),
+            0,
+            intra_buf.getvalue(),
+        )
+
+        # 3. Partial failure in parallel mode runs all variants and preserves output order.
+        fail_barrier = threading.Barrier(2, timeout=5.0)
+
+        def on_partial_failure(_method: str, url: str, _range_hdr: str | None) -> None:
+            if url in (cli.HUB_RELEASES_URL, cli.IDE_RELEASES_URL):
+                fail_barrier.wait()
+
+        fail_urlopen, _ = self._make_mock_urlopen(
+            fail_urls={cli.IDE_RELEASES_URL: 503},
+            on_request=on_partial_failure,
+        )
+        fail_buf = io.StringIO()
+        fail_rc = smoke_test.main(["--variant", "all"], urlopen=fail_urlopen, out=fail_buf, cli=cli)
+        fail_lines = fail_buf.getvalue().splitlines()
+        self.assertEqual(fail_rc, 1)
+        self.assertEqual(len(fail_lines), 2, fail_lines)
+        self.assertTrue(fail_lines[0].startswith("[PASS] app:"), fail_lines)
+        self.assertTrue(fail_lines[1].startswith("[FAIL] ide:"), fail_lines)
 
     def test_partial_failure_runs_all_variants(self) -> None:
         urlopen, _ = self._make_mock_urlopen(fail_urls={cli.HUB_RELEASES_URL: 503})
@@ -1111,6 +1395,7 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("[FAIL] app:", output)
         self.assertIn("[PASS] ide:", output)
+        self.assertLess(output.index("[FAIL] app:"), output.index("[PASS] ide:"))
 
     def test_ide_sha256_mismatch_fails(self) -> None:
         urlopen, _ = self._make_mock_urlopen(ide_sha_override="0" * 64)
@@ -1124,7 +1409,7 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertIn("SHA-256 mismatch", output)
 
     def test_aarch64_404_reachability_fails(self) -> None:
-        urlopen, _ = self._make_mock_urlopen(fail_urls={self.hub_arm64_url: 404})
+        urlopen, calls = self._make_mock_urlopen(fail_urls={self.hub_arm64_url: 404})
         buf = io.StringIO()
 
         rc = smoke_test.main(["--variant", "app"], urlopen=urlopen, out=buf, cli=cli)
@@ -1133,6 +1418,8 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("[FAIL] app:", output)
         self.assertIn("404", output)
+        arm64_calls = [c for c in calls if c[1] == self.hub_arm64_url]
+        self.assertEqual(arm64_calls, [("HEAD", self.hub_arm64_url, None)])
 
     def test_read_only_workspace_guarantee(self) -> None:
         before = _snapshot_workspace(REPO_ROOT)
