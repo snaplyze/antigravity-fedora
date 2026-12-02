@@ -4,7 +4,7 @@
 
 - **Назначение и пользователи:** Неофициальный user-local установщик и автообновлятор **Antigravity 2.0** (`app`, алиас `agent`) и **Antigravity IDE** (`ide`) для пользователей Fedora (Workstation и Atomic — Silverblue/Kinoite), устанавливающий приложения и лаунчеры в `~/.local` без `sudo`, RPM и `rpm-ostree`.
 - **Быстрый узкий сигнал:**
-  - один тестовый модуль: `python3 -m unittest tests.test_core_updater -v` (или `tests.test_day2_ux`, `tests.test_shims_and_transition`, `tests.test_uninstall_and_migrations`, `tests.test_workflows_and_smoke_test`);
+  - один тестовый модуль: `python3 -m unittest discover -s tests -p test_core_updater.py -v` (подходит для любого из 5 файлов: `test_core_updater.py`, `test_day2_ux.py`, `test_shims_and_transition.py`, `test_uninstall_and_migrations.py`, `test_workflows_and_smoke_test.py`; запуск через `tests.<module>` без `-s tests` или `PYTHONPATH=tests` падает на кросс-импорте `test_core_updater`);
   - линтеры и проверка shell-скриптов: `make lint` (`ruff check .`, `shellcheck -S warning install.sh uninstall.sh`, `bash -n install.sh uninstall.sh`);
   - проверка синтаксиса скриптов без `.py`: `python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py`.
 - **Полные обязательные проверки:** `python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py && make check` (эквивалент джобов `test` и `lint` в `.github/workflows/ci.yml` и пререлизного гейта в `.github/workflows/release.yml`; 97 офлайн-тестов).
