@@ -1005,6 +1005,122 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             self.assertEqual(mock_ctx.call_count, 1)
             self.assertEqual(mock_opener.call_count, 1)
 
+    def test_download_and_verify_skips_unused_sha256_and_unlinks_archive_early(self) -> None:
+        payload = b"hello-archive-payload" * 16
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        url = "https://example.com/pkg.tar.gz"
+        urlopen, _ = make_router({url: (payload, {"Content-Length": str(len(payload))})})
+
+        # 1. Default compute_sha256=True computes and returns digest even when expected_sha256=None
+        dest_default = self.root / "default.bin"
+        self.assertEqual(
+            cli.download_and_verify(url, dest_default, expected_sha256=None, urlopen=urlopen),
+            expected_sha,
+        )
+
+        # 2. compute_sha256=False with expected_sha256=None skips hashlib.sha256 completely
+        dest_skip = self.root / "skip.bin"
+        with mock.patch.object(
+            cli.hashlib, "sha256", side_effect=AssertionError("sha256 must not be called")
+        ):
+            digest = cli.download_and_verify(
+                url,
+                dest_skip,
+                expected_sha256=None,
+                compute_sha256=False,
+                urlopen=urlopen,
+            )
+        self.assertEqual(digest, "")
+        self.assertEqual(dest_skip.read_bytes(), payload)
+
+        # 3. expected_sha256!=None ALWAYS verifies SHA-256 even if compute_sha256=False
+        dest_verify = self.root / "verify.bin"
+        self.assertEqual(
+            cli.download_and_verify(
+                url,
+                dest_verify,
+                expected_sha256=expected_sha,
+                compute_sha256=False,
+                urlopen=urlopen,
+            ),
+            expected_sha,
+        )
+        with self.assertRaises(cli.UpdaterError):
+            cli.download_and_verify(
+                url,
+                dest_verify,
+                expected_sha256="0" * 64,
+                compute_sha256=False,
+                urlopen=urlopen,
+            )
+
+        # 4. Full app install skips SHA-256 hashing AND unlinks package.tar.gz before extract_icon
+        hub_tar = build_hub_tarball()
+        hub_rel = json.dumps({"version": "2.36.0", "execution_id": "22"}).encode()
+        hub_dl = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-22/linux-x64/Antigravity.tar.gz"
+        urlopen_hub, _ = make_router(
+            {
+                cli.HUB_RELEASES_URL: (hub_rel, None),
+                hub_dl: (hub_tar, {"Content-Length": str(len(hub_tar))}),
+            }
+        )
+        archive_existed_at_icon: list[bool] = []
+        real_extract_icon = cli.extract_icon
+
+        def spy_extract_icon(variant_key: str, bundle_dir: Path) -> bytes:
+            # staging_run / "extract" / "<top_dir>" -> archive was staging_run / "package.tar.gz"
+            archive_file = bundle_dir.parent.parent / "package.tar.gz"
+            archive_existed_at_icon.append(archive_file.exists())
+            return real_extract_icon(variant_key, bundle_dir)
+
+        with mock.patch.object(
+            cli.hashlib, "sha256", side_effect=AssertionError("app install must not hash archive")
+        ), mock.patch.object(cli, "extract_icon", side_effect=spy_extract_icon), mock.patch.object(
+            cli, "_refresh_desktop_caches"
+        ):
+            rc_app = cli.install_or_update_variant(
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_hub,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
+        self.assertEqual(rc_app, 0)
+        self.assertEqual(archive_existed_at_icon, [False])
+
+        # 5. Full ide install STILL verifies SHA-256 AND unlinks package.tar.gz before extract_icon
+        ide_tar = build_ide_tarball()
+        ide_sha = hashlib.sha256(ide_tar).hexdigest()
+        ide_rel = json.dumps({"version": "2.9.0"}).encode()
+        ide_dl = "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz"
+        ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        urlopen_ide, _ = make_router(
+            {
+                cli.IDE_RELEASES_URL: (ide_rel, None),
+                ide_api: (json.dumps({"sha256hash": ide_sha, "url": ide_dl}).encode(), None),
+                ide_dl: (ide_tar, {"Content-Length": str(len(ide_tar))}),
+            }
+        )
+        archive_existed_at_icon.clear()
+        with mock.patch.object(cli, "extract_icon", side_effect=spy_extract_icon), mock.patch.object(
+            cli, "_refresh_desktop_caches"
+        ):
+            rc_ide = cli.install_or_update_variant(
+                "ide",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_ide,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
+        self.assertEqual(rc_ide, 0)
+        self.assertEqual(archive_existed_at_icon, [False])
+
 
 class TestAtomicSwapAndLock(BaseUpdaterTestCase):
     def test_fresh_install_upgrade_prune_and_failure_rollback(self) -> None:
@@ -1979,6 +2095,61 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
             )
         self.assertTrue(stray_file.is_file())
 
+    def test_find_running_pids_by_variant_single_proc_scan(self) -> None:
+        app_exe = self.paths.variant_root("app") / "versions" / "2.36.0" / "antigravity"
+        ide_exe = self.paths.variant_root("ide") / "versions" / "2.9.0" / "antigravity-ide"
+        self._add_fake_proc(301, str(app_exe))
+        self._add_fake_proc(102, f"{app_exe} (deleted)")
+        self._add_fake_proc(205, str(ide_exe))
+        self._add_fake_proc(999, "/usr/bin/python3")
+
+        real_scandir = os.scandir
+        proc_scans = 0
+
+        def counting_scandir(path="."):
+            nonlocal proc_scans
+            if Path(path) == self.proc_root:
+                proc_scans += 1
+            return real_scandir(path)
+
+        with mock.patch.object(cli.os, "scandir", side_effect=counting_scandir):
+            found = cli.find_running_pids_by_variant(["app", "ide"], self.paths)
+            self.assertEqual(found, {"app": [102, 301], "ide": [205]})
+            self.assertEqual(proc_scans, 1)
+
+            proc_scans = 0
+            out_status = io.StringIO()
+            self.assertEqual(cli.cmd_status(self.paths, out=out_status), 0)
+            self.assertEqual(proc_scans, 1)
+            self.assertIn("102, 301", out_status.getvalue())
+            self.assertIn("205", out_status.getvalue())
+
+            proc_scans = 0
+            out_uninst = io.StringIO()
+            cli.uninstall_variants(
+                ["app", "ide"],
+                self.paths,
+                user_only=True,
+                dry_run=True,
+                is_tty=False,
+                out=out_uninst,
+            )
+            self.assertEqual(proc_scans, 1)
+            self.assertIn("102, 301", out_uninst.getvalue())
+            self.assertIn("205", out_uninst.getvalue())
+
+            # _prune_old_versions & _cleanup_legacy_user_dirs skip /proc when nothing to check
+            proc_scans = 0
+            ver_dir = self.paths.versions_dir("app") / "2.36.0"
+            ver_dir.mkdir(parents=True, exist_ok=True)
+            cli._prune_old_versions(
+                self.paths.versions_dir("app"),
+                keep_name="2.36.0",
+                proc_root=self.proc_root,
+            )
+            cli._cleanup_legacy_user_dirs("app", self.paths)
+            self.assertEqual(proc_scans, 0)
+
 
 class TestIconExtraction(BaseUpdaterTestCase):
     def test_asar_root_and_nested_icon_extraction(self) -> None:
@@ -2039,6 +2210,49 @@ class TestIconExtraction(BaseUpdaterTestCase):
             unpacked_icon.write_bytes(FAKE_PNG)
             self.assertEqual(cli.extract_hub_icon_from_asar(asar_path), FAKE_PNG)
 
+    def test_find_asar_file_uses_bfs_for_shallow_icon(self) -> None:
+        deep_png = FAKE_PNG + b"-deep-node-modules"
+        shallow_png = FAKE_PNG + b"-shallow-assets"
+        tree = {
+            "node_modules": {
+                "files": {
+                    "pkg": {
+                        "files": {
+                            "nested": {
+                                "files": {
+                                    "icon.png": {"size": len(deep_png), "offset": "0"},
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "assets": {
+                "files": {
+                    "icon.png": {"size": len(shallow_png), "offset": str(len(deep_png))},
+                }
+            },
+        }
+        asar_path = self.root / "bfs.asar"
+        asar_path.write_bytes(build_asar(tree, deep_png + shallow_png))
+        self.assertEqual(cli.extract_hub_icon_from_asar(asar_path), shallow_png)
+
+        # Iterative BFS handles >1000-level deep subtrees without RecursionError
+        deep_branch: dict[str, object] = {}
+        cursor = deep_branch
+        for idx in range(1200):
+            nxt: dict[str, object] = {}
+            cursor[f"d{idx}"] = {"files": nxt}
+            cursor = nxt
+        wide_map: dict[str, object] = {
+            "node_modules": {"files": deep_branch},
+            "assets": {"files": {"icon.png": {"size": 8, "offset": "0"}}},
+        }
+        located = cli._find_asar_file(wide_map, "icon.png")
+        self.assertIsNotNone(located)
+        assert located is not None
+        self.assertEqual(located[1], Path("assets") / "icon.png")
+
 
 class TestDesktopIntegration(BaseUpdaterTestCase):
     def test_desktop_entry_content_and_v1_coexistence(self) -> None:
@@ -2089,6 +2303,67 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
                 cli._path_contains_bin_dir(self.paths.bin_dir, env),
                 f"Expected env={env!r} not to match {bin_str}",
             )
+
+    def test_desktop_exec_escaping_spaces_percent_quotes_and_control_chars(self) -> None:
+        # Plain safe path stays unquoted
+        plain = Path("/home/user/.local/bin/antigravity")
+        self.assertEqual(cli._format_desktop_exec_arg(plain), str(plain))
+
+        # Percent alone is escaped to %%
+        pct = Path("/home/100%/.local/bin/antigravity")
+        self.assertEqual(cli._format_desktop_exec_arg(pct), "/home/100%%/.local/bin/antigravity")
+
+        # Spaces are double-quoted; quotes, $, `, \ are escaped per Desktop Entry Spec
+        spaced = Path('/home/my user/a"b$c`d\\e%f/.local/bin/antigravity')
+        formatted = cli._format_desktop_exec_arg(spaced)
+        self.assertTrue(formatted.startswith('"') and formatted.endswith('"'))
+        self.assertIn("%%f", formatted)
+        self.assertIn('\\\\"', formatted)
+        self.assertIn("\\\\$", formatted)
+        self.assertIn("\\\\`", formatted)
+        self.assertIn("\\\\\\\\", formatted)
+
+        # render_desktop_entry escapes both bin_path and cli_path
+        spaced_cli = Path("/home/my user/.local/bin/antigravity-update")
+        rendered = cli.render_desktop_entry(
+            cli.VARIANTS["app"],
+            Path("/home/my user/.local/bin/antigravity"),
+            cli_path=spaced_cli,
+        )
+        self.assertIn(f'Exec="/home/my user/.local/bin/antigravity" {cli.WAYLAND_FLAGS} %F', rendered)
+        self.assertIn(
+            f'Exec="/home/my user/.local/bin/antigravity" {cli.WAYLAND_FLAGS} --new-window %F',
+            rendered,
+        )
+        self.assertIn('Exec="/home/my user/.local/bin/antigravity-update" launch-update --mode app', rendered)
+
+        # Control characters (\n, \r, \x00) are rejected with UpdaterError
+        for bad in ("/home/u\n/bin", "/home/u\r/bin", "/home/u\x00/bin"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(cli.UpdaterError):
+                    cli._format_desktop_exec_arg(Path(bad))
+
+    def test_refresh_desktop_caches_passes_double_dash(self) -> None:
+        hicolor = self.paths.xdg_data_home / "icons" / "hicolor"
+        hicolor.mkdir(parents=True)
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            recorded.append(list(cmd))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(cli.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), mock.patch.object(
+            cli.subprocess, "run", side_effect=fake_run
+        ):
+            cli._refresh_desktop_caches(self.paths)
+
+        self.assertEqual(
+            recorded,
+            [
+                ["update-desktop-database", "--", str(self.paths.applications_dir)],
+                ["gtk-update-icon-cache", "-f", "-t", "--", str(hicolor)],
+            ],
+        )
 
 
 class TestSelfUpdate(BaseUpdaterTestCase):
@@ -2322,6 +2597,47 @@ class TestSelfUpdate(BaseUpdaterTestCase):
         self.assertTrue(unrelated_tmp.is_file())
         self.assertEqual(events, ["fchmod:0o755", "fsync", "replace"])
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+
+    def test_self_update_validates_release_repo(self) -> None:
+        target = self.root / "antigravity-update"
+        target.write_text("#!/usr/bin/env python3\nVERSION = '0.1.0'\n", encoding="utf-8")
+
+        urlopen_never, seen_bad = make_router({})
+        for bad_repo in (
+            "../x",
+            "./x",
+            "x/..",
+            "x/.",
+            "a/b/c",
+            "bad repo",
+            "owner/repo?q=1",
+            "owner/repo#frag",
+            "owner/repo\n",
+            " ",
+        ):
+            with self.subTest(repo=bad_repo):
+                with self.assertRaises(cli.UpdaterError) as ctx:
+                    cli.self_update(
+                        target_script=target,
+                        env={"ANTIGRAVITY_RELEASE_REPO": bad_repo},
+                        urlopen=urlopen_never,
+                        out=io.StringIO(),
+                    )
+                self.assertIn("ANTIGRAVITY_RELEASE_REPO", str(ctx.exception))
+        self.assertEqual(seen_bad, [])
+
+        # Valid custom owner/repo resolves to expected GitHub API URL
+        api_url = "https://api.github.com/repos/custom-org/custom.repo/releases/latest"
+        same_json = json.dumps({"tag_name": f"v{cli.VERSION}", "assets": []}).encode()
+        urlopen_ok, seen_ok = make_router({api_url: (same_json, None)})
+        rc = cli.self_update(
+            target_script=target,
+            env={"ANTIGRAVITY_RELEASE_REPO": "custom-org/custom.repo"},
+            urlopen=urlopen_ok,
+            out=io.StringIO(),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_ok, [api_url])
 
 
 class TestCLIErgonomics(BaseUpdaterTestCase):

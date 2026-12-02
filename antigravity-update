@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import concurrent.futures
 import contextlib
 import errno
@@ -46,6 +47,9 @@ WAYLAND_FLAGS = (
 VERSION_RE = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
 EXEC_ID_RE = re.compile(r"[0-9]{1,32}")
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+RELEASE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+RPM_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
+_DESKTOP_EXEC_RESERVED_CHARS = frozenset(" \t\n\"'\\><~|&;$*?#()`")
 
 MIN_FREE_BYTES = 500 * 1024 * 1024
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -59,6 +63,27 @@ LEGACY_MARKER = "/usr/share/antigravity"
 DEFAULT_CONFIG: dict[str, bool] = {"timer_enabled": True, "auto_update": False}
 NOTIFY_UNIT_NAME = "antigravity-notify"
 NOTIFY_TIMEOUT_SECONDS = 300
+_NOTIFY_WAIT_SH = (
+    'cli=$1\n'
+    'mode=$2\n'
+    'summary=$3\n'
+    'body=$4\n'
+    'icon=$5\n'
+    'limit=$6\n'
+    'set -- notify-send -a "Antigravity Updater"\n'
+    'if [ -n "$icon" ]; then\n'
+    '    set -- "$@" -i "$icon"\n'
+    'fi\n'
+    'set -- "$@" -A "update=Update Now" -- "$summary" "$body"\n'
+    'if command -v timeout >/dev/null 2>&1; then\n'
+    '    action=$(timeout -- "$limit" "$@" 2>/dev/null) || exit 0\n'
+    'else\n'
+    '    action=$("$@" 2>/dev/null) || exit 0\n'
+    'fi\n'
+    'if [ "$action" = "update" ]; then\n'
+    '    exec "$cli" launch-update --mode "$mode"\n'
+    'fi\n'
+)
 TERMINAL_FALLBACKS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("xdg-terminal-exec", ()),
     ("ptyxis", ("--",)),
@@ -694,10 +719,12 @@ def download_and_verify(
     expected_sha256: str | None = None,
     require_content_length: bool = True,
     max_bytes: int = MAX_ARCHIVE_BYTES,
+    compute_sha256: bool = True,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
 ) -> str:
     expected_length: int | None = None
-    hasher = hashlib.sha256()
+    should_hash = compute_sha256 or expected_sha256 is not None
+    hasher = hashlib.sha256() if should_hash else None
     bytes_written = 0
 
     with _open_url(url, urlopen=urlopen, timeout=120) as resp:
@@ -734,7 +761,8 @@ def download_and_verify(
                             f"Download from {url} exceeds maximum allowed size ({max_bytes} bytes)"
                         )
                     out.write(chunk)
-                    hasher.update(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
         except (http.client.HTTPException, OSError) as exc:
             raise UpdaterError(f"Network or I/O error downloading {url}: {exc}") from exc
 
@@ -742,6 +770,9 @@ def download_and_verify(
         raise UpdaterError(
             f"Truncated download from {url}: got {bytes_written} bytes, expected {expected_length}"
         )
+
+    if hasher is None:
+        return ""
 
     digest = hasher.hexdigest()
     if expected_sha256 is not None and not hmac.compare_digest(digest, expected_sha256.lower()):
@@ -777,14 +808,19 @@ def _find_asar_file(
     target_name: str,
     prefix: Path = Path(),
 ) -> tuple[Mapping[str, Any], Path] | None:
-    direct = files_map.get(target_name)
-    if isinstance(direct, Mapping) and "files" not in direct:
-        return direct, prefix / target_name
-    for name, entry in files_map.items():
-        if isinstance(entry, Mapping) and isinstance(entry.get("files"), Mapping):
-            found = _find_asar_file(entry["files"], target_name, prefix / name)
-            if found is not None:
-                return found
+    queue: collections.deque[tuple[Mapping[str, Any], Path]] = collections.deque(
+        [(files_map, prefix)]
+    )
+    while queue:
+        current_map, current_prefix = queue.popleft()
+        direct = current_map.get(target_name)
+        if isinstance(direct, Mapping) and "files" not in direct:
+            return direct, current_prefix / target_name
+        for name, entry in current_map.items():
+            if isinstance(entry, Mapping):
+                sub_files = entry.get("files")
+                if isinstance(sub_files, Mapping):
+                    queue.append((sub_files, current_prefix / name))
     return None
 
 
@@ -898,21 +934,22 @@ def atomic_symlink(target: Path | str, link_path: Path) -> None:
 
 
 def _collect_proc_exe_targets(proc_root: Path) -> list[str]:
-    if not proc_root.is_dir():
-        return []
+    targets: list[str] = []
     try:
-        entries = list(proc_root.iterdir())
+        with os.scandir(proc_root) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.isascii() and name.isdigit()):
+                    continue
+                try:
+                    exe_target = os.readlink(os.path.join(entry.path, "exe"))
+                except OSError:
+                    continue
+                if exe_target.endswith(" (deleted)"):
+                    exe_target = exe_target[:-10]
+                targets.append(exe_target)
     except OSError:
         return []
-    targets: list[str] = []
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            exe_target = os.readlink(entry / "exe")
-        except OSError:
-            continue
-        targets.append(exe_target.removesuffix(" (deleted)"))
     return targets
 
 
@@ -931,48 +968,64 @@ def _is_dir_in_use(directory: Path, exe_targets: Sequence[str]) -> bool:
     if not exe_targets:
         return False
     roots = _dir_roots(directory)
-    prefixes = [root.rstrip("/") + "/" for root in roots]
+    prefixes = tuple(root.rstrip("/") + "/" for root in roots)
+    root_set = set(roots)
     for exe_target in exe_targets:
-        if any(
-            exe_target == root or exe_target.startswith(prefix)
-            for root, prefix in zip(roots, prefixes)
-        ):
+        if exe_target.startswith(prefixes) or exe_target in root_set:
             return True
     return False
 
 
-def find_running_pids(variant_key: str, paths: Paths) -> list[int]:
-    if not paths.proc_root.is_dir():
-        return []
+def find_running_pids_by_variant(
+    variant_keys: Sequence[str],
+    paths: Paths,
+) -> dict[str, list[int]]:
+    keys = list(dict.fromkeys(normalize_variant(k) for k in variant_keys))
+    matched: dict[str, list[int]] = {key: [] for key in keys}
+    if not keys:
+        return matched
 
-    roots: list[str] = []
-    for candidate in (paths.variant_root(variant_key), *paths.legacy_user_dirs(variant_key)):
-        for root in _dir_roots(candidate):
-            if root not in roots:
-                roots.append(root)
-
-    prefixes = [root.rstrip("/") + "/" for root in roots]
-    matched: list[int] = []
+    variant_matchers: list[tuple[str, set[str], tuple[str, ...]]] = []
+    for key in keys:
+        roots: list[str] = []
+        for candidate in (paths.variant_root(key), *paths.legacy_user_dirs(key)):
+            for root in _dir_roots(candidate):
+                if root not in roots:
+                    roots.append(root)
+        prefixes = tuple(root.rstrip("/") + "/" for root in roots)
+        variant_matchers.append((key, set(roots), prefixes))
 
     try:
-        entries = list(paths.proc_root.iterdir())
+        with os.scandir(paths.proc_root) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.isascii() and name.isdigit()):
+                    continue
+                try:
+                    exe_target = os.readlink(os.path.join(entry.path, "exe"))
+                except OSError:
+                    continue
+
+                if exe_target.endswith(" (deleted)"):
+                    exe_target = exe_target[:-10]
+
+                pid: int | None = None
+                for key, root_set, prefixes in variant_matchers:
+                    if exe_target.startswith(prefixes) or exe_target in root_set:
+                        if pid is None:
+                            pid = int(name)
+                        matched[key].append(pid)
     except OSError:
-        return []
+        return {key: [] for key in keys}
 
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            exe_target = os.readlink(entry / "exe")
-        except OSError:
-            continue
+    for key in keys:
+        matched[key].sort()
+    return matched
 
-        exe_target = exe_target.removesuffix(" (deleted)")
 
-        if any(exe_target == root or exe_target.startswith(prefix) for root, prefix in zip(roots, prefixes)):
-            matched.append(int(entry.name))
-
-    return sorted(matched)
+def find_running_pids(variant_key: str, paths: Paths) -> list[int]:
+    key = normalize_variant(variant_key)
+    return find_running_pids_by_variant([key], paths)[key]
 
 
 def get_installed_version(variant_key: str, paths: Paths) -> tuple[str | None, Path | None]:
@@ -1016,12 +1069,27 @@ def preserve_legacy_desktop(variant_key: str, paths: Paths) -> bool:
     return repositioned
 
 
+def _format_desktop_exec_arg(path: Path) -> str:
+    raw = str(path)
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise UpdaterError(f"Desktop entry path contains unsupported control character: {raw!r}")
+    escaped = raw.replace("%", "%%")
+    if any(ch in _DESKTOP_EXEC_RESERVED_CHARS for ch in escaped):
+        for ch in ("\\", '"', "`", "$"):
+            escaped = escaped.replace(ch, "\\" + ch)
+        escaped = f'"{escaped}"'
+    # Apply Desktop Entry string-value escaping (runs before Exec argument unquoting).
+    return escaped.replace("\\", "\\\\").replace("\t", "\\t")
+
+
 def render_desktop_entry(
     variant: VariantSpec,
     bin_path: Path,
     cli_path: Path | None = None,
 ) -> str:
     effective_cli = bin_path.parent / "antigravity-update" if cli_path is None else cli_path
+    formatted_bin = _format_desktop_exec_arg(bin_path)
+    formatted_cli = _format_desktop_exec_arg(effective_cli)
     return (
         "[Desktop Entry]\n"
         "Version=1.0\n"
@@ -1029,7 +1097,7 @@ def render_desktop_entry(
         f"Name={variant.pretty_name}\n"
         f"Comment={variant.comment}\n"
         "GenericName=Text Editor\n"
-        f"Exec={bin_path} {WAYLAND_FLAGS} %F\n"
+        f"Exec={formatted_bin} {WAYLAND_FLAGS} %F\n"
         f"Icon={variant.icon_name}\n"
         "Terminal=false\n"
         "Categories=Development;IDE;TextEditor;\n"
@@ -1041,12 +1109,12 @@ def render_desktop_entry(
         "\n"
         "[Desktop Action new-empty-window]\n"
         "Name=New Empty Window\n"
-        f"Exec={bin_path} {WAYLAND_FLAGS} --new-window %F\n"
+        f"Exec={formatted_bin} {WAYLAND_FLAGS} --new-window %F\n"
         f"Icon={variant.icon_name}\n"
         "\n"
         "[Desktop Action check-updates]\n"
         "Name=Check for Updates\n"
-        f"Exec={effective_cli} launch-update --mode {variant.key}\n"
+        f"Exec={formatted_cli} launch-update --mode {variant.key}\n"
         f"Icon={variant.icon_name}\n"
     )
 
@@ -1054,27 +1122,33 @@ def render_desktop_entry(
 def _refresh_desktop_caches(paths: Paths) -> None:
     if shutil.which("update-desktop-database"):
         subprocess.run(
-            ["update-desktop-database", str(paths.applications_dir)],
+            ["update-desktop-database", "--", str(paths.applications_dir)],
             capture_output=True,
             check=False,
         )
     hicolor_root = paths.xdg_data_home / "icons" / "hicolor"
     if shutil.which("gtk-update-icon-cache") and hicolor_root.is_dir():
         subprocess.run(
-            ["gtk-update-icon-cache", "-f", "-t", str(hicolor_root)],
+            ["gtk-update-icon-cache", "-f", "-t", "--", str(hicolor_root)],
             capture_output=True,
             check=False,
         )
 
 
-def write_desktop_integration(variant_key: str, paths: Paths) -> bool:
+def write_desktop_integration(
+    variant_key: str,
+    paths: Paths,
+    *,
+    refresh_caches: bool = True,
+) -> bool:
     repositioned = preserve_legacy_desktop(variant_key, paths)
     variant = VARIANTS[variant_key]
     desktop_file = paths.desktop_path(variant_key)
     content = render_desktop_entry(variant, paths.bin_link(variant_key), cli_path=paths.cli_bin_path)
     atomic_write_bytes(desktop_file, content.encode("utf-8"), mode=0o644)
     os.utime(desktop_file, None)
-    _refresh_desktop_caches(paths)
+    if refresh_caches:
+        _refresh_desktop_caches(paths)
     return repositioned
 
 
@@ -1103,19 +1177,75 @@ def _remove_path(path: Path) -> bool:
     return True
 
 
+def _has_installed_variant(variant_key: str, paths: Paths) -> bool:
+    if get_installed_version(variant_key, paths)[0] is not None:
+        return True
+    if _path_exists(paths.current_link(variant_key)):
+        return True
+    return any(_path_exists(d) for d in paths.legacy_user_dirs(variant_key))
+
+
 def _has_any_installed_variant(paths: Paths, *, exclude: Sequence[str] = ()) -> bool:
-    for key in VARIANTS:
-        if key in exclude:
-            continue
-        if _path_exists(paths.variant_root(key)):
-            return True
-        if any(_path_exists(d) for d in paths.legacy_user_dirs(key)):
-            return True
-    return False
+    return any(
+        _has_installed_variant(key, paths)
+        for key in VARIANTS
+        if key not in exclude
+    )
 
 
 def is_fedora_atomic(paths: Paths) -> bool:
     return paths.ostree_booted_path.exists()
+
+
+def _format_rpm_remove_cmd(rpm_name: str, paths: Paths) -> str:
+    if is_fedora_atomic(paths):
+        return f"rpm-ostree uninstall {rpm_name}"
+    return f"sudo dnf remove {rpm_name}"
+
+
+def _rpm_line_matches(line: str, rpm_name: str) -> bool:
+    stripped = line.strip()
+    if stripped == rpm_name:
+        return True
+    prefix = f"{rpm_name}-"
+    return (
+        stripped.startswith(prefix)
+        and len(stripped) > len(prefix)
+        and stripped[len(prefix)].isascii()
+        and stripped[len(prefix)].isdigit()
+        and " " not in stripped
+    )
+
+
+def _query_installed_rpms(
+    variant_keys: Sequence[str],
+    paths: Paths,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> dict[str, tuple[str, str] | None]:
+    keys = list(dict.fromkeys(normalize_variant(k) for k in variant_keys))
+    if not keys:
+        return {}
+    rpm_names = [VARIANTS[k].rpm_name for k in keys]
+    try:
+        result = run_cmd(
+            ["rpm", "-q", "--qf", "%{NAME}\n", "--", *rpm_names],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {k: None for k in keys}
+
+    lines = (result.stdout or "").splitlines()
+    detected: dict[str, tuple[str, str] | None] = {}
+    for key in keys:
+        rpm_name = VARIANTS[key].rpm_name
+        if any(_rpm_line_matches(line, rpm_name) for line in lines):
+            detected[key] = (rpm_name, _format_rpm_remove_cmd(rpm_name, paths))
+        else:
+            detected[key] = None
+    return detected
 
 
 def detect_installed_rpm(
@@ -1124,19 +1254,48 @@ def detect_installed_rpm(
     *,
     run_cmd: Callable[..., Any] = subprocess.run,
 ) -> tuple[str, str] | None:
-    rpm_name = VARIANTS[variant_key].rpm_name
-    try:
-        result = run_cmd(["rpm", "-q", rpm_name], capture_output=True, text=True, check=False)
-    except FileNotFoundError:
-        return None
-    if result.returncode != 0:
-        return None
-    remove_cmd = (
-        f"rpm-ostree uninstall {rpm_name}"
-        if is_fedora_atomic(paths)
-        else f"sudo dnf remove {rpm_name}"
-    )
-    return rpm_name, remove_cmd
+    key = normalize_variant(variant_key)
+    return _query_installed_rpms([key], paths, run_cmd=run_cmd)[key]
+
+
+_ORIG_DETECT_INSTALLED_RPM = detect_installed_rpm
+
+
+def detect_installed_rpms(
+    variant_keys: Sequence[str],
+    paths: Paths,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> dict[str, tuple[str, str] | None]:
+    keys = list(dict.fromkeys(normalize_variant(k) for k in variant_keys))
+    if not keys:
+        return {}
+    if detect_installed_rpm is not _ORIG_DETECT_INSTALLED_RPM:
+        return {k: detect_installed_rpm(k, paths, run_cmd=run_cmd) for k in keys}
+    return _query_installed_rpms(keys, paths, run_cmd=run_cmd)
+
+
+def report_legacy_rpms(
+    variant_keys: Sequence[str],
+    paths: Paths,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    out: Any = None,
+) -> bool:
+    detected = detect_installed_rpms(variant_keys, paths, run_cmd=run_cmd)
+    stream = sys.stdout if out is None else out
+    reported = False
+    for info in detected.values():
+        if info is None:
+            continue
+        rpm_name, remove_cmd = info
+        print(
+            f"Warning: Legacy RPM package '{rpm_name}' is installed and may cause duplicate launchers.",
+            file=stream,
+        )
+        print(f"Remove it manually with: {remove_cmd}", file=stream)
+        reported = True
+    return reported
 
 
 def report_legacy_rpm(
@@ -1146,17 +1305,7 @@ def report_legacy_rpm(
     run_cmd: Callable[..., Any] = subprocess.run,
     out: Any = None,
 ) -> bool:
-    detected = detect_installed_rpm(variant_key, paths, run_cmd=run_cmd)
-    if detected is None:
-        return False
-    stream = sys.stdout if out is None else out
-    rpm_name, remove_cmd = detected
-    print(
-        f"Warning: Legacy RPM package '{rpm_name}' is installed and may cause duplicate launchers.",
-        file=stream,
-    )
-    print(f"Remove it manually with: {remove_cmd}", file=stream)
-    return True
+    return report_legacy_rpms([variant_key], paths, run_cmd=run_cmd, out=out)
 
 
 def find_legacy_system_paths(variant_keys: Sequence[str], paths: Paths) -> list[Path]:
@@ -1210,6 +1359,93 @@ def build_sudo_cleanup_commands(
     return cmds
 
 
+def _is_within_dir(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_atomic_readonly_path(path: Path, paths: Paths) -> bool:
+    if not is_fedora_atomic(paths):
+        return False
+    return _is_within_dir(path, paths.system_applications_dir) or _is_within_dir(
+        path, paths.system_pixmaps_dir
+    )
+
+
+def _query_rpm_owners(
+    path: Path,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> tuple[list[str], bool]:
+    try:
+        result = run_cmd(
+            ["rpm", "-qf", "--queryformat", "%{NAME}\n", "--", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return [], False
+    if result.returncode != 0:
+        return [], True
+    owners: list[str] = []
+    for raw_line in (result.stdout or "").splitlines():
+        candidate = raw_line.strip()
+        if candidate and RPM_NAME_RE.fullmatch(candidate) and candidate not in owners:
+            owners.append(candidate)
+    return owners, True
+
+
+def _filter_legacy_system_paths(
+    legacy_paths: Sequence[Path],
+    paths: Paths,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    out: Any = None,
+) -> list[Path]:
+    stream = sys.stdout if out is None else out
+    removable: list[Path] = []
+    rpm_owned_by_pkg: dict[str, list[Path]] = {}
+    atomic_readonly: list[Path] = []
+    rpm_available = True
+
+    for path in legacy_paths:
+        owners: list[str] = []
+        if rpm_available:
+            owners, rpm_available = _query_rpm_owners(path, run_cmd=run_cmd)
+        if owners:
+            for pkg in owners:
+                rpm_owned_by_pkg.setdefault(pkg, []).append(path)
+            continue
+        if _is_atomic_readonly_path(path, paths):
+            atomic_readonly.append(path)
+            continue
+        removable.append(path)
+
+    for pkg, owned_paths in rpm_owned_by_pkg.items():
+        remove_cmd = _format_rpm_remove_cmd(pkg, paths)
+        print(
+            f"Skipping RPM-owned path(s) for package '{pkg}' (remove manually with: {remove_cmd}):",
+            file=stream,
+        )
+        for p in owned_paths:
+            print(f"  {p}", file=stream)
+
+    if atomic_readonly:
+        print(
+            "Skipping read-only system path(s) on Fedora Atomic "
+            "(if installed via RPM, remove with 'rpm-ostree uninstall <package>'):",
+            file=stream,
+        )
+        for p in atomic_readonly:
+            print(f"  {p}", file=stream)
+
+    return removable
+
+
 def handle_legacy_system_cleanup(
     legacy_paths: Sequence[Path],
     paths: Paths,
@@ -1226,7 +1462,16 @@ def handle_legacy_system_cleanup(
     if not legacy_paths:
         return False
 
-    cmds = build_sudo_cleanup_commands(legacy_paths, paths)
+    removable_paths = _filter_legacy_system_paths(
+        legacy_paths,
+        paths,
+        run_cmd=run_cmd,
+        out=out,
+    )
+    if not removable_paths:
+        return False
+
+    cmds = build_sudo_cleanup_commands(removable_paths, paths)
     formatted_cmds = [shlex.join(cmd) for cmd in cmds]
 
     if context == "migration":
@@ -1238,7 +1483,7 @@ def handle_legacy_system_cleanup(
     else:
         print("Legacy system-wide Antigravity files detected:", file=out)
 
-    for path in legacy_paths:
+    for path in removable_paths:
         print(f"  {path}", file=out)
     print("Cleanup command(s):", file=out)
     for cmd_str in formatted_cmds:
@@ -1300,13 +1545,14 @@ def _update_legacy_desktop_icon(variant_key: str, paths: Paths) -> bool:
     return True
 
 
-def migrate_legacy_user_pixmap(
+def _migrate_legacy_user_pixmap(
     variant_key: str,
     paths: Paths,
     *,
     dry_run: bool = False,
+    refresh_caches: bool = True,
     out: Any = None,
-) -> bool:
+) -> tuple[bool, bool]:
     stream = sys.stdout if out is None else out
     variant = VARIANTS[variant_key]
     shared_pixmap = paths.pixmaps_dir / "antigravity.png"
@@ -1314,7 +1560,7 @@ def migrate_legacy_user_pixmap(
     candidates = [variant_pixmap] if variant_pixmap == shared_pixmap else [variant_pixmap, shared_pixmap]
     existing = [p for p in candidates if _path_exists(p)]
     if not existing:
-        return False
+        return False, False
 
     other_keys = [k for k in VARIANTS if k != variant_key]
     other_needs_shared = any(
@@ -1327,14 +1573,14 @@ def migrate_legacy_user_pixmap(
     to_unlink = [p for p in existing if p != shared_pixmap or not other_needs_shared]
 
     if not needs_copy and not to_unlink:
-        return False
+        return False, False
 
     if dry_run:
         if needs_copy:
             print(f"[dry-run] Would migrate legacy pixmap to {target_icon}.", file=stream)
         for pixmap in to_unlink:
             print(f"[dry-run] Would remove legacy pixmap {pixmap}.", file=stream)
-        return True
+        return True, False
 
     migrated = False
     if needs_copy:
@@ -1349,7 +1595,8 @@ def migrate_legacy_user_pixmap(
                 break
 
     desktop_updated = target_icon.is_file() and _update_legacy_desktop_icon(variant_key, paths)
-    if migrated or desktop_updated:
+    cache_dirty = migrated or desktop_updated
+    if cache_dirty and refresh_caches:
         _refresh_desktop_caches(paths)
 
     for pixmap in to_unlink:
@@ -1360,8 +1607,26 @@ def migrate_legacy_user_pixmap(
 
     if migrated or desktop_updated or to_unlink:
         print(f"Migrated legacy user icon pixmaps for {variant.pretty_name}.", file=stream)
-        return True
-    return False
+        return True, cache_dirty
+    return False, False
+
+
+def migrate_legacy_user_pixmap(
+    variant_key: str,
+    paths: Paths,
+    *,
+    dry_run: bool = False,
+    refresh_caches: bool = True,
+    out: Any = None,
+) -> bool:
+    did_work, _ = _migrate_legacy_user_pixmap(
+        variant_key,
+        paths,
+        dry_run=dry_run,
+        refresh_caches=refresh_caches,
+        out=out,
+    )
+    return did_work
 
 
 def _cleanup_legacy_user_dirs(
@@ -1370,11 +1635,12 @@ def _cleanup_legacy_user_dirs(
     *,
     out: Any = None,
 ) -> list[Path]:
+    existing_legacy = [d for d in paths.legacy_user_dirs(variant_key) if _path_exists(d)]
+    if not existing_legacy:
+        return []
     exe_targets = _collect_proc_exe_targets(paths.proc_root)
     removed: list[Path] = []
-    for legacy_dir in paths.legacy_user_dirs(variant_key):
-        if not _path_exists(legacy_dir):
-            continue
+    for legacy_dir in existing_legacy:
         if exe_targets and _is_dir_in_use(legacy_dir, exe_targets):
             if out is not None:
                 print(
@@ -1397,9 +1663,18 @@ def _run_legacy_migrations(
     input_fn: Callable[[str], str],
     run_cmd: Callable[..., Any],
     out: Any,
-) -> None:
-    migrate_legacy_user_pixmap(variant_key, paths, dry_run=dry_run, out=out)
-    report_legacy_rpm(variant_key, paths, run_cmd=run_cmd, out=out)
+    refresh_caches: bool = True,
+    check_rpm: bool = True,
+) -> bool:
+    _, cache_dirty = _migrate_legacy_user_pixmap(
+        variant_key,
+        paths,
+        dry_run=dry_run,
+        refresh_caches=refresh_caches,
+        out=out,
+    )
+    if check_rpm:
+        report_legacy_rpm(variant_key, paths, run_cmd=run_cmd, out=out)
     legacy_sys = find_legacy_system_paths([variant_key], paths)
     handle_legacy_system_cleanup(
         legacy_sys,
@@ -1413,6 +1688,7 @@ def _run_legacy_migrations(
         out=out,
         fail_on_error=False,
     )
+    return cache_dirty
 
 
 def _cleanup_stale_staging(staging_dir: Path) -> None:
@@ -1434,10 +1710,16 @@ def _prune_old_versions(
 ) -> None:
     if not versions_dir.is_dir():
         return
-    exe_targets = _collect_proc_exe_targets(proc_root) if proc_root is not None else []
-    for item in sorted(versions_dir.iterdir()):
-        if item.name == keep_name:
-            continue
+    candidates = [item for item in sorted(versions_dir.iterdir()) if item.name != keep_name]
+    if not candidates:
+        return
+    has_dir_candidates = any(item.is_dir() and not item.is_symlink() for item in candidates)
+    exe_targets = (
+        _collect_proc_exe_targets(proc_root)
+        if proc_root is not None and has_dir_candidates
+        else []
+    )
+    for item in candidates:
         if item.is_dir() and not item.is_symlink():
             if exe_targets and _is_dir_in_use(item, exe_targets):
                 if out is not None:
@@ -1594,6 +1876,9 @@ def _install_or_update_variant(
     assume_yes: bool = False,
     force: bool = False,
     defer_if_running: bool = False,
+    refresh_caches: bool = True,
+    check_rpm: bool = True,
+    cache_dirty: list[bool] | None = None,
     machine: str | None = None,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
     disk_usage: Callable[[Path], Any] = shutil.disk_usage,
@@ -1645,7 +1930,7 @@ def _install_or_update_variant(
             )
             return 0, False
         print(f"{variant.pretty_name} is already up to date ({installed_ver}).", file=stream)
-        _run_legacy_migrations(
+        migration_dirty = _run_legacy_migrations(
             variant_key,
             paths,
             dry_run=dry_run,
@@ -1654,7 +1939,11 @@ def _install_or_update_variant(
             input_fn=input_fn,
             run_cmd=run_cmd,
             out=stream,
+            refresh_caches=refresh_caches,
+            check_rpm=check_rpm,
         )
+        if migration_dirty and cache_dirty is not None:
+            cache_dirty.append(True)
         return 0, True
 
     if dry_run:
@@ -1681,6 +1970,8 @@ def _install_or_update_variant(
             input_fn=input_fn,
             run_cmd=run_cmd,
             out=stream,
+            refresh_caches=False,
+            check_rpm=check_rpm,
         )
         return 0, True
 
@@ -1720,10 +2011,12 @@ def _install_or_update_variant(
             expected_sha256=resolved_release.sha256,
             require_content_length=require_cl,
             max_bytes=MAX_ARCHIVE_BYTES,
+            compute_sha256=resolved_release.sha256 is not None,
             urlopen=urlopen,
         )
 
         extracted_dir = extract_tarball(archive_path, staging_run / "extract")
+        archive_path.unlink(missing_ok=True)
         binary_path = extracted_dir / variant.binary_name
         if not binary_path.is_file():
             raise UpdaterError(
@@ -1777,7 +2070,11 @@ def _install_or_update_variant(
             had_legacy = _path_exists(legacy_desktop_path)
             try:
                 atomic_write_bytes(icon_path, icon_bytes, mode=0o644)
-                return write_desktop_integration(variant_key, paths)
+                return write_desktop_integration(
+                    variant_key,
+                    paths,
+                    refresh_caches=refresh_caches,
+                )
             except BaseException:
                 with contextlib.suppress(OSError):
                     if prev_desktop is not None:
@@ -1809,6 +2106,8 @@ def _install_or_update_variant(
                 proc_root=paths.proc_root,
             )
         )
+        if cache_dirty is not None:
+            cache_dirty.append(True)
         _prune_old_versions(
             paths.versions_dir(variant_key),
             keep_name=resolved_release.version,
@@ -1833,7 +2132,7 @@ def _install_or_update_variant(
             f"Note: {paths.bin_dir} is not in PATH. Add it to launch '{variant.binary_name}' from your shell.",
             file=stream,
         )
-    _run_legacy_migrations(
+    migration_dirty = _run_legacy_migrations(
         variant_key,
         paths,
         dry_run=False,
@@ -1842,7 +2141,11 @@ def _install_or_update_variant(
         input_fn=input_fn,
         run_cmd=run_cmd,
         out=stream,
+        refresh_caches=refresh_caches,
+        check_rpm=check_rpm,
     )
+    if migration_dirty and cache_dirty is not None:
+        cache_dirty.append(True)
     return 0, True
 
 
@@ -1856,6 +2159,7 @@ def install_or_update_variant(
     assume_yes: bool = False,
     force: bool = False,
     defer_if_running: bool = False,
+    refresh_caches: bool = True,
     machine: str | None = None,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
     disk_usage: Callable[[Path], Any] = shutil.disk_usage,
@@ -1874,6 +2178,7 @@ def install_or_update_variant(
         assume_yes=assume_yes,
         force=force,
         defer_if_running=defer_if_running,
+        refresh_caches=refresh_caches,
         machine=machine,
         urlopen=urlopen,
         disk_usage=disk_usage,
@@ -1934,6 +2239,19 @@ def _cleanup_stale_self_update_tmps(script_path: Path) -> None:
                         item.unlink(missing_ok=True)
 
 
+def _validate_release_repo(repo: str) -> str:
+    if not RELEASE_REPO_RE.fullmatch(repo):
+        raise UpdaterError(
+            f"Invalid ANTIGRAVITY_RELEASE_REPO {repo!r} (expected 'owner/repo')"
+        )
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise UpdaterError(
+            f"Invalid ANTIGRAVITY_RELEASE_REPO {repo!r} ('.' and '..' segments are not allowed)"
+        )
+    return repo
+
+
 def self_update(
     *,
     target_script: Path | None = None,
@@ -1951,7 +2269,7 @@ def self_update(
 
     api_url = env_map.get("ANTIGRAVITY_RELEASE_API_URL")
     if not api_url:
-        repo = env_map.get("ANTIGRAVITY_RELEASE_REPO") or DEFAULT_REPO
+        repo = _validate_release_repo(env_map.get("ANTIGRAVITY_RELEASE_REPO") or DEFAULT_REPO)
         api_url = f"https://api.github.com/repos/{repo}/releases/latest"
 
     release = http_get_json(api_url, urlopen=urlopen)
@@ -2027,22 +2345,46 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
-def load_config(paths: Paths) -> dict[str, bool]:
+def load_config(paths: Paths, *, err: Any = None) -> dict[str, bool]:
     config = dict(DEFAULT_CONFIG)
-    raw = _read_json_dict(paths.config_path)
-    if raw is not None:
-        for key in DEFAULT_CONFIG:
-            value = raw.get(key)
-            if isinstance(value, bool):
-                config[key] = value
+    if not paths.config_path.is_file():
+        return config
+    err_stream = sys.stderr if err is None else err
+    try:
+        raw = json.loads(paths.config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        print(
+            f"Warning: Ignoring corrupt config {paths.config_path}: {exc}",
+            file=err_stream,
+        )
+        return config
+    if not isinstance(raw, dict):
+        print(
+            f"Warning: Ignoring corrupt config {paths.config_path}: expected JSON object",
+            file=err_stream,
+        )
+        return config
+    for key in DEFAULT_CONFIG:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(value, bool):
+            config[key] = value
+        else:
+            print(
+                f"Warning: Ignoring invalid boolean for '{key}' in {paths.config_path}: {value!r}",
+                file=err_stream,
+            )
     return config
 
 
 def save_config(paths: Paths, config: Mapping[str, Any]) -> None:
-    payload = {
-        key: bool(config.get(key, default))
-        for key, default in DEFAULT_CONFIG.items()
-    }
+    payload: dict[str, bool] = {}
+    for key, default in DEFAULT_CONFIG.items():
+        value = config.get(key, default)
+        if not isinstance(value, bool):
+            raise UpdaterError(f"Config key '{key}' must be a boolean, got {value!r}")
+        payload[key] = value
     data = json.dumps(payload, indent=2) + "\n"
     atomic_write_bytes(paths.config_path, data.encode("utf-8"), mode=0o600)
 
@@ -2119,6 +2461,58 @@ def _run_systemctl_user(
         return None
 
 
+def _write_if_changed(dest_path: Path, data: bytes, mode: int = 0o644) -> bool:
+    if dest_path.is_file() and not dest_path.is_symlink():
+        try:
+            if dest_path.read_bytes() == data:
+                return False
+        except OSError:
+            pass
+    atomic_write_bytes(dest_path, data, mode=mode)
+    return True
+
+
+def _query_timer_systemd_state(
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> tuple[str, str] | None:
+    res = _run_systemctl_user(
+        [
+            "show",
+            "--property=LoadState,UnitFileState,ActiveState",
+            "antigravity-update.timer",
+        ],
+        run_cmd=run_cmd,
+    )
+    if res is None:
+        return None
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip() or "unknown"
+        return detail, "unknown"
+
+    props: dict[str, str] = {}
+    for line in (res.stdout or "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            props[key.strip()] = value.strip()
+
+    load_state = props.get("LoadState", "")
+    unit_file_state = props.get("UnitFileState", "")
+    active_state = props.get("ActiveState", "")
+
+    if load_state == "not-found":
+        enabled_text = "not-found"
+    elif unit_file_state:
+        enabled_text = unit_file_state
+    elif load_state:
+        enabled_text = "disabled"
+    else:
+        enabled_text = "unknown"
+
+    active_text = active_state or "unknown"
+    return enabled_text, active_text
+
+
 def install_timer(
     paths: Paths,
     *,
@@ -2126,10 +2520,33 @@ def install_timer(
     out: Any = None,
 ) -> bool:
     stream = sys.stdout if out is None else out
-    atomic_write_bytes(paths.service_unit_path, render_service_unit().encode("utf-8"), mode=0o644)
-    atomic_write_bytes(paths.timer_unit_path, render_timer_unit().encode("utf-8"), mode=0o644)
+    service_changed = _write_if_changed(
+        paths.service_unit_path, render_service_unit().encode("utf-8"), mode=0o644
+    )
+    timer_changed = _write_if_changed(
+        paths.timer_unit_path, render_timer_unit().encode("utf-8"), mode=0o644
+    )
+    units_changed = service_changed or timer_changed
 
-    for args in (["daemon-reload"], ["enable", "--now", "antigravity-update.timer"]):
+    if not units_changed:
+        state = _query_timer_systemd_state(run_cmd=run_cmd)
+        if state is None:
+            print(
+                "Warning: 'systemctl' not found; wrote timer units but could not enable them.",
+                file=stream,
+            )
+            return False
+        enabled_text, active_text = state
+        if enabled_text == "enabled" and active_text == "active":
+            print("Systemd user timer (antigravity-update.timer) is already enabled.", file=stream)
+            return True
+
+    systemctl_steps: list[list[str]] = []
+    if units_changed:
+        systemctl_steps.append(["daemon-reload"])
+    systemctl_steps.append(["enable", "--now", "antigravity-update.timer"])
+
+    for args in systemctl_steps:
         result = _run_systemctl_user(args, run_cmd=run_cmd)
         if result is None:
             print(
@@ -2184,17 +2601,11 @@ def timer_status(
     unit_state = "installed" if paths.timer_units_installed else "not installed"
     print(f"Unit files: {unit_state} ({paths.systemd_user_dir})", file=stream)
 
-    enabled_res = _run_systemctl_user(["is-enabled", "antigravity-update.timer"], run_cmd=run_cmd)
-    if enabled_res is None:
+    state = _query_timer_systemd_state(run_cmd=run_cmd)
+    if state is None:
         print("systemctl: unavailable", file=stream)
         return 0
-    active_res = _run_systemctl_user(["is-active", "antigravity-update.timer"], run_cmd=run_cmd)
-    enabled_text = (enabled_res.stdout or enabled_res.stderr or "").strip() or "unknown"
-    active_text = (
-        ((active_res.stdout or active_res.stderr or "").strip() or "unknown")
-        if active_res is not None
-        else "unknown"
-    )
+    enabled_text, active_text = state
     print(f"Enabled: {enabled_text}", file=stream)
     print(f"Active: {active_text}", file=stream)
     return 0
@@ -2296,42 +2707,41 @@ def dispatch_update_notification(
     summary, body, fallback_body, icon, mode = _format_update_notification(updates)
 
     if which("systemd-run") is not None:
-        if which("systemctl") is not None:
-            with contextlib.suppress(OSError):
-                _run_systemctl_user(["stop", f"{NOTIFY_UNIT_NAME}.service"], run_cmd=run_cmd)
+        transient_cmd = [
+            "systemd-run",
+            "--user",
+            f"--unit={NOTIFY_UNIT_NAME}",
+            "--collect",
+            f"--property=RuntimeMaxSec={NOTIFY_TIMEOUT_SECONDS}",
+            "--",
+            "sh",
+            "-c",
+            _NOTIFY_WAIT_SH,
+            "_",
+            str(paths.cli_bin_path),
+            mode,
+            summary,
+            body,
+            icon,
+            str(NOTIFY_TIMEOUT_SECONDS),
+        ]
         try:
-            res = run_cmd(
-                [
-                    "systemd-run",
-                    "--user",
-                    f"--unit={NOTIFY_UNIT_NAME}",
-                    "--collect",
-                    f"--property=RuntimeMaxSec={NOTIFY_TIMEOUT_SECONDS}",
-                    "--",
-                    str(paths.cli_bin_path),
-                    "notify-wait",
-                    "--mode",
-                    mode,
-                    "--summary",
-                    summary,
-                    "--body",
-                    body,
-                    "--icon",
-                    icon,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            res = run_cmd(transient_cmd, capture_output=True, text=True, check=False)
             if res.returncode == 0:
                 return True
+            if which("systemctl") is not None:
+                with contextlib.suppress(OSError):
+                    _run_systemctl_user(["stop", f"{NOTIFY_UNIT_NAME}.service"], run_cmd=run_cmd)
+                retry_res = run_cmd(transient_cmd, capture_output=True, text=True, check=False)
+                if retry_res.returncode == 0:
+                    return True
         except OSError:
             pass
 
     # Fallback without --action/--wait so a Type=oneshot service never blocks.
     try:
         res = run_cmd(
-            ["notify-send", "-a", "Antigravity Updater", "-i", icon, summary, fallback_body],
+            ["notify-send", "-a", "Antigravity Updater", "-i", icon, "--", summary, fallback_body],
             capture_output=True,
             text=True,
             check=False,
@@ -2353,6 +2763,8 @@ def cmd_notify_wait(
     which: Callable[[str], str | None] = shutil.which,
     popen: Callable[..., Any] = subprocess.Popen,
 ) -> int:
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise UpdaterError(f"--timeout must be a positive integer, got {timeout!r}")
     try:
         result = run_cmd(
             [
@@ -2363,6 +2775,7 @@ def cmd_notify_wait(
                 icon,
                 "-A",
                 "update=Update Now",
+                "--",
                 summary,
                 body,
             ],
@@ -2389,6 +2802,7 @@ def cmd_background_check(
     run_cmd: Callable[..., Any] = subprocess.run,
     which: Callable[[str], str | None] = shutil.which,
     out: Any = None,
+    err: Any = None,
 ) -> int:
     stream = sys.stdout if out is None else out
     if not any(get_installed_version(key, paths)[0] is not None for key in VARIANTS):
@@ -2409,7 +2823,7 @@ def cmd_background_check(
                     lock.remove_on_exit = True
                 return 0
 
-            config = load_config(paths)
+            config = load_config(paths, err=err)
             outcomes = _resolve_upstreams(
                 list(installed.keys()),
                 machine=machine,
@@ -2419,9 +2833,9 @@ def cmd_background_check(
 
             outdated: dict[str, ReleaseInfo] = {}
             for key, installed_ver in installed.items():
-                release, err = outcomes[key]
-                if err is not None:
-                    print(f"Background check skipped {key}: {err}", file=stream)
+                release, outcome_err = outcomes[key]
+                if outcome_err is not None:
+                    print(f"Background check skipped {key}: {outcome_err}", file=stream)
                     continue
                 assert release is not None
                 if is_update_available(installed_ver, release.version):
@@ -2431,24 +2845,37 @@ def cmd_background_check(
                 return 0
 
             if config["auto_update"]:
-                for key, release in outdated.items():
-                    try:
-                        install_or_update_variant(
-                            key,
-                            paths,
-                            release=release,
-                            defer_if_running=True,
-                            assume_yes=False,
-                            is_tty=False,
-                            machine=machine,
-                            urlopen=urlopen,
-                            disk_usage=disk_usage,
-                            env=env,
-                            run_cmd=run_cmd,
-                            out=stream,
-                        )
-                    except UpdaterError as exc:
-                        print(f"Background auto-update failed for {key}: {exc}", file=stream)
+                cache_dirty: list[bool] = []
+                rpm_check_keys: list[str] = []
+                try:
+                    for key, release in outdated.items():
+                        try:
+                            rc, completed = _install_or_update_variant(
+                                key,
+                                paths,
+                                release=release,
+                                defer_if_running=True,
+                                assume_yes=False,
+                                is_tty=False,
+                                refresh_caches=False,
+                                check_rpm=False,
+                                cache_dirty=cache_dirty,
+                                machine=machine,
+                                urlopen=urlopen,
+                                disk_usage=disk_usage,
+                                env=env,
+                                run_cmd=run_cmd,
+                                out=stream,
+                            )
+                            if rc == 0 and completed:
+                                rpm_check_keys.append(key)
+                        except UpdaterError as exc:
+                            print(f"Background auto-update failed for {key}: {exc}", file=stream)
+                finally:
+                    if cache_dirty:
+                        _refresh_desktop_caches(paths)
+                    if rpm_check_keys:
+                        report_legacy_rpms(rpm_check_keys, paths, run_cmd=run_cmd, out=stream)
                 return 0
 
             state = load_state(paths)
@@ -2520,12 +2947,13 @@ def cmd_check(
     return 0
 
 
-def cmd_status(paths: Paths, *, out: Any = None) -> int:
+def cmd_status(paths: Paths, *, out: Any = None, err: Any = None) -> int:
     stream = sys.stdout if out is None else out
     print(f"antigravity-update {VERSION}", file=stream)
+    pids_by_variant = find_running_pids_by_variant(list(VARIANTS.keys()), paths)
     for key, variant in VARIANTS.items():
         installed_ver, install_path = get_installed_version(key, paths)
-        pids = find_running_pids(key, paths)
+        pids = pids_by_variant[key]
         pid_text = ", ".join(str(p) for p in pids) if pids else "none"
         if installed_ver and install_path:
             print(
@@ -2534,7 +2962,7 @@ def cmd_status(paths: Paths, *, out: Any = None) -> int:
             )
         else:
             print(f"{variant.pretty_name} ({key}): not installed (running PIDs: {pid_text})", file=stream)
-    config = load_config(paths)
+    config = load_config(paths, err=err)
     auto_state = "enabled" if config["auto_update"] else "disabled"
     timer_state = "installed" if paths.timer_units_installed else "not installed"
     print(f"Auto-update: {auto_state}", file=stream)
@@ -2548,12 +2976,13 @@ def cmd_timer(
     *,
     run_cmd: Callable[..., Any] = subprocess.run,
     out: Any = None,
+    err: Any = None,
 ) -> int:
     if action == "status":
         return timer_status(paths, run_cmd=run_cmd, out=out)
     enabled = action == "enable"
     with FileLock(paths.lock_path):
-        config = load_config(paths)
+        config = load_config(paths, err=err)
         config["timer_enabled"] = enabled
         save_config(paths, config)
         if enabled:
@@ -2569,17 +2998,18 @@ def cmd_config(
     auto_update: str | None = None,
     show: bool = False,
     out: Any = None,
+    err: Any = None,
 ) -> int:
     stream = sys.stdout if out is None else out
     if auto_update is not None:
         with FileLock(paths.lock_path):
-            config = load_config(paths)
+            config = load_config(paths, err=err)
             config["auto_update"] = auto_update == "on"
             save_config(paths, config)
         state_word = "enabled" if config["auto_update"] else "disabled"
         print(f"Auto-update {state_word}.", file=stream)
     else:
-        config = load_config(paths)
+        config = load_config(paths, err=err)
     if show or auto_update is None:
         print(json.dumps(config, indent=2), file=stream)
     return 0
@@ -2688,8 +3118,20 @@ def uninstall_variants(
     tty = sys.stdin.isatty() if is_tty is None else is_tty
     targets = list(dict.fromkeys(normalize_variant(k) for k in variant_keys))
 
+    remaining_keys = [
+        key for key in VARIANTS if key not in targets and _has_installed_variant(key, paths)
+    ]
+    any_remaining = bool(remaining_keys)
+    if remove_self and remaining_keys:
+        remaining_names = ", ".join(VARIANTS[key].pretty_name for key in remaining_keys)
+        raise UpdaterError(
+            f"Cannot remove antigravity-update with --self/--purge while {remaining_names} "
+            "remains installed. Pass --both --self or remove the remaining variant first."
+        )
+
+    pids_by_variant = find_running_pids_by_variant(targets, paths)
     for key in targets:
-        pids = find_running_pids(key, paths)
+        pids = pids_by_variant[key]
         if pids:
             pid_list = ", ".join(str(p) for p in pids)
             print(
@@ -2697,7 +3139,6 @@ def uninstall_variants(
                 file=stream,
             )
 
-    any_remaining = _has_any_installed_variant(paths, exclude=targets)
     user_candidates = _collect_uninstall_user_paths(
         targets, paths, include_shared_pixmap=not any_remaining
     )
@@ -2716,49 +3157,83 @@ def uninstall_variants(
     if not dry_run:
         with contextlib.suppress(OSError):
             paths.pixmaps_dir.rmdir()
+        if not any_remaining:
+            for key in VARIANTS:
+                if key not in targets:
+                    _cleanup_stale_staging(paths.staging_dir(key))
+                    with contextlib.suppress(OSError):
+                        paths.staging_dir(key).rmdir()
+                    with contextlib.suppress(OSError):
+                        paths.versions_dir(key).rmdir()
+                    with contextlib.suppress(OSError):
+                        paths.variant_root(key).rmdir()
         with contextlib.suppress(OSError):
             paths.app_data_root.rmdir()
         if removed_user_any:
             _refresh_desktop_caches(paths)
 
-    legacy_sys: list[Path] = []
-    if not user_only:
-        legacy_sys = find_legacy_system_paths(targets, paths)
-        handle_legacy_system_cleanup(
-            legacy_sys,
-            paths,
-            context="uninstall",
-            dry_run=dry_run,
-            assume_yes=assume_yes,
-            is_tty=tty,
-            input_fn=input_fn,
-            run_cmd=run_cmd,
-            out=stream,
-            fail_on_error=True,
-        )
-
     removed_timer = False
     if not any_remaining:
+        has_timer_units = _path_exists(paths.service_unit_path) or _path_exists(paths.timer_unit_path)
+        has_notify_state = _path_exists(paths.notify_state_path)
+        teardown_active = has_timer_units or has_notify_state or remove_self
         removed_timer = uninstall_timer(paths, dry_run=dry_run, run_cmd=run_cmd, out=stream)
+        if teardown_active and not dry_run:
+            _run_systemctl_user(["stop", f"{NOTIFY_UNIT_NAME}.service"], run_cmd=run_cmd)
         if not dry_run:
             _cleanup_state_dir(paths, keep_lock=True)
 
     removed_self_any = False
     if remove_self:
-        if _path_exists(paths.cli_bin_path):
-            removed_self_any = True
-            if dry_run:
-                print(f"[dry-run] Would remove {paths.cli_bin_path}.", file=stream)
-            else:
-                _remove_path(paths.cli_bin_path)
-                print(f"Removed {paths.cli_bin_path}.", file=stream)
+        for self_path in (paths.cli_bin_path, paths.config_path):
+            if _path_exists(self_path):
+                removed_self_any = True
+                if dry_run:
+                    print(f"[dry-run] Would remove {self_path}.", file=stream)
+                else:
+                    _remove_path(self_path)
+                    print(f"Removed {self_path}.", file=stream)
+        if not dry_run:
+            with contextlib.suppress(OSError):
+                paths.config_dir.rmdir()
     elif not any_remaining and _path_exists(paths.cli_bin_path):
         print(
             f"Note: {paths.cli_bin_path} was kept. Pass --self or --purge to remove it.",
             file=stream,
         )
 
-    if not removed_user_any and not legacy_sys and not removed_self_any and not removed_timer:
+    legacy_sys: list[Path] = []
+    reported_rpm = False
+    deferred_error: UpdaterError | None = None
+    if not user_only:
+        reported_rpm = report_legacy_rpms(targets, paths, run_cmd=run_cmd, out=stream)
+        legacy_sys = find_legacy_system_paths(targets, paths)
+        try:
+            handle_legacy_system_cleanup(
+                legacy_sys,
+                paths,
+                context="uninstall",
+                dry_run=dry_run,
+                assume_yes=assume_yes,
+                is_tty=tty,
+                input_fn=input_fn,
+                run_cmd=run_cmd,
+                out=stream,
+                fail_on_error=True,
+            )
+        except UpdaterError as exc:
+            deferred_error = exc
+
+    if deferred_error is not None:
+        raise deferred_error
+
+    if (
+        not removed_user_any
+        and not legacy_sys
+        and not reported_rpm
+        and not removed_self_any
+        and not removed_timer
+    ):
         print("No installed Antigravity files found for the selected variant(s).", file=stream)
 
     return 0
@@ -2809,7 +3284,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--purge",
         dest="remove_self",
         action="store_true",
-        help="Also remove antigravity-update",
+        help="Also remove antigravity-update and updater config (keeps ~/.config/Antigravity/)",
     )
     p_uninstall.add_argument("--dry-run", action="store_true", help="Preview actions without making changes")
     p_uninstall.add_argument("-y", "--yes", action="store_true", help="Accept prompts automatically")
@@ -2880,7 +3355,7 @@ def main(
             previous_handlers.append((sig, prev))
 
         if args.command == "status":
-            return cmd_status(resolved_paths, out=stdout)
+            return cmd_status(resolved_paths, out=stdout, err=stderr)
 
         if args.command == "check":
             return cmd_check(
@@ -2902,6 +3377,7 @@ def main(
                 run_cmd=run_cmd,
                 which=which,
                 out=stdout,
+                err=stderr,
             )
 
         if args.command == "notify-wait":
@@ -2928,7 +3404,7 @@ def main(
             return 0
 
         if args.command == "timer":
-            return cmd_timer(args.action, resolved_paths, run_cmd=run_cmd, out=stdout)
+            return cmd_timer(args.action, resolved_paths, run_cmd=run_cmd, out=stdout, err=stderr)
 
         if args.command == "config":
             return cmd_config(
@@ -2936,6 +3412,7 @@ def main(
                 auto_update=args.auto_update,
                 show=args.show,
                 out=stdout,
+                err=stderr,
             )
 
         if args.command == "self-update":
@@ -2975,7 +3452,12 @@ def main(
                     run_cmd=run_cmd,
                     out=stdout,
                 )
-                if rc == 0 and completed and not args.no_timer and load_config(resolved_paths)["timer_enabled"]:
+                if (
+                    rc == 0
+                    and completed
+                    and not args.no_timer
+                    and load_config(resolved_paths, err=stderr)["timer_enabled"]
+                ):
                     if args.dry_run:
                         print("[dry-run] Would install and enable systemd user timer.", file=stdout)
                     else:
@@ -3016,23 +3498,36 @@ def main(
                         )
                     targets = [explicit_target]
 
-                for key in targets:
-                    install_or_update_variant(
-                        key,
-                        resolved_paths,
-                        dry_run=args.dry_run,
-                        assume_yes=args.yes,
-                        force=args.force,
-                        defer_if_running=args.defer_if_running,
-                        machine=machine,
-                        urlopen=urlopen,
-                        disk_usage=disk_usage,
-                        env=env_map,
-                        is_tty=tty,
-                        input_fn=input_fn,
-                        run_cmd=run_cmd,
-                        out=stdout,
-                    )
+                cache_dirty: list[bool] = []
+                rpm_check_keys: list[str] = []
+                try:
+                    for key in targets:
+                        rc, completed = _install_or_update_variant(
+                            key,
+                            resolved_paths,
+                            dry_run=args.dry_run,
+                            assume_yes=args.yes,
+                            force=args.force,
+                            defer_if_running=args.defer_if_running,
+                            refresh_caches=False,
+                            check_rpm=False,
+                            cache_dirty=cache_dirty,
+                            machine=machine,
+                            urlopen=urlopen,
+                            disk_usage=disk_usage,
+                            env=env_map,
+                            is_tty=tty,
+                            input_fn=input_fn,
+                            run_cmd=run_cmd,
+                            out=stdout,
+                        )
+                        if rc == 0 and completed:
+                            rpm_check_keys.append(key)
+                finally:
+                    if not args.dry_run and cache_dirty:
+                        _refresh_desktop_caches(resolved_paths)
+                    if rpm_check_keys:
+                        report_legacy_rpms(rpm_check_keys, resolved_paths, run_cmd=run_cmd, out=stdout)
             return 0
 
         if args.command == "uninstall":
