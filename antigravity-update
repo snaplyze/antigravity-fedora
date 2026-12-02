@@ -10,6 +10,7 @@ import concurrent.futures
 import contextlib
 import errno
 import fcntl
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -60,6 +61,7 @@ MAX_SUMS_BYTES = 64 * 1024
 MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 4 * 1024 * 1024 * 1024
 MAX_EXTRACTED_MEMBERS = 100_000
+MAX_TAR_HEADER_BYTES = 1024 * 1024
 MAX_TAR_TRAILING_BYTES = 1024 * 1024
 MAX_ASAR_HEADER_BYTES = 16 * 1024 * 1024
 MAX_ICON_BYTES = 16 * 1024 * 1024
@@ -949,6 +951,71 @@ def _write_fd_all(fd: int, data: bytes) -> None:
             written += n
 
 
+class _BoundedTarStream:
+    """Wrap a decompressed tar stream to cap single-read metadata and total stream bytes."""
+
+    def __init__(
+        self,
+        raw: Any,
+        *,
+        max_stream_bytes: int,
+        max_single_read: int,
+        archive_name: str,
+    ) -> None:
+        self._raw = raw
+        self._max_stream_bytes = max_stream_bytes
+        self._max_single_read = max_single_read
+        self._archive_name = archive_name
+        self._pos = 0
+
+    def tell(self) -> int:
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            raise UpdaterError(
+                f"Archive {self._archive_name} attempted an unbounded stream read"
+            )
+        if size == 0:
+            return b""
+        if size > self._max_single_read:
+            raise UpdaterError(
+                f"Archive {self._archive_name} metadata exceeds maximum allowed size "
+                f"({self._max_single_read} bytes)"
+            )
+        if self._pos + size > self._max_stream_bytes:
+            allowed = self._max_stream_bytes - self._pos
+            if allowed < 0:
+                raise UpdaterError(
+                    f"Archive {self._archive_name} exceeds maximum uncompressed stream size"
+                )
+            data = self._raw.read(allowed + 1)
+            self._pos += len(data)
+            if self._pos > self._max_stream_bytes:
+                raise UpdaterError(
+                    f"Archive {self._archive_name} exceeds maximum uncompressed stream size"
+                )
+            return data
+        data = self._raw.read(size)
+        self._pos += len(data)
+        return data
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        else:
+            raise UpdaterError(f"Unsupported seek mode in archive {self._archive_name}")
+        if target < 0 or target > self._max_stream_bytes:
+            raise UpdaterError(
+                f"Archive {self._archive_name} exceeds maximum uncompressed stream size"
+            )
+        new_pos = self._raw.seek(target, os.SEEK_SET)
+        self._pos = new_pos
+        return new_pos
+
+
 def extract_tarball(
     archive_path: Path,
     extract_dir: Path,
@@ -967,165 +1034,174 @@ def extract_tarball(
     member_count = 0
     total_bytes = 0
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    max_single_read = min(MAX_TAR_HEADER_BYTES, max(DOWNLOAD_CHUNK_SIZE, max_extracted_bytes))
+    framing_budget = min(max_members * 2048, max(DOWNLOAD_CHUNK_SIZE, max_extracted_bytes * 4))
+    max_stream_bytes = max_extracted_bytes + framing_budget
 
     try:
-        with tarfile.open(archive_path, mode="r:gz") as tf:
-            for member in tf:
-                member_count += 1
-                if member_count > max_members:
-                    raise UpdaterError(
-                        f"Archive {archive_name} exceeds maximum member count ({max_members})"
-                    )
-
-                if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
-                    raise UpdaterError(
-                        f"Unsupported special file in archive {archive_name}: {member.name!r}"
-                    )
-
-                is_dir = member.isdir()
-                is_reg = member.isreg()
-                is_sym = member.issym()
-                is_lnk = member.islnk()
-                if not (is_dir or is_reg or is_sym or is_lnk):
-                    raise UpdaterError(
-                        f"Unsupported tar member type in archive {archive_name}: {member.name!r}"
-                    )
-
-                parts = _normalize_tar_rel_parts(member.name, archive_name, allow_empty=is_dir)
-                if is_dir and not parts:
-                    continue
-
-                parent_parts = parts[:-1]
-                parent_dir_str = _ensure_real_parent_dirs(
-                    extract_dir_str, parent_parts, archive_name, verified_dirs
-                )
-                dest_str = os.path.join(parent_dir_str, parts[-1])
-                base_mode = (member.mode & 0o777) & ~0o022
-
-                if is_dir:
-                    safe_dir_mode = base_mode | 0o700
-                    if os.path.islink(dest_str):
+        with gzip.open(archive_path, "rb") as gz_fh:
+            bounded_stream = _BoundedTarStream(
+                gz_fh,
+                max_stream_bytes=max_stream_bytes,
+                max_single_read=max_single_read,
+                archive_name=archive_name,
+            )
+            with tarfile.open(fileobj=bounded_stream, mode="r:") as tf:
+                for member in tf:
+                    member_count += 1
+                    if member_count > max_members:
                         raise UpdaterError(
-                            f"Refusing symlink directory target in archive {archive_name}: {member.name!r}"
+                            f"Archive {archive_name} exceeds maximum member count ({max_members})"
                         )
-                    if os.path.exists(dest_str):
-                        if not os.path.isdir(dest_str):
+
+                    if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                        raise UpdaterError(
+                            f"Unsupported special file in archive {archive_name}: {member.name!r}"
+                        )
+
+                    is_dir = member.isdir()
+                    is_reg = member.isreg()
+                    is_sym = member.issym()
+                    is_lnk = member.islnk()
+                    if not (is_dir or is_reg or is_sym or is_lnk):
+                        raise UpdaterError(
+                            f"Unsupported tar member type in archive {archive_name}: {member.name!r}"
+                        )
+
+                    parts = _normalize_tar_rel_parts(member.name, archive_name, allow_empty=is_dir)
+                    if is_dir and not parts:
+                        continue
+
+                    parent_parts = parts[:-1]
+                    parent_dir_str = _ensure_real_parent_dirs(
+                        extract_dir_str, parent_parts, archive_name, verified_dirs
+                    )
+                    dest_str = os.path.join(parent_dir_str, parts[-1])
+                    base_mode = (member.mode & 0o777) & ~0o022
+
+                    if is_dir:
+                        safe_dir_mode = base_mode | 0o700
+                        if os.path.islink(dest_str):
                             raise UpdaterError(
-                                f"Directory collides with existing file in archive {archive_name}: {member.name!r}"
+                                f"Refusing symlink directory target in archive {archive_name}: {member.name!r}"
                             )
-                    else:
-                        os.mkdir(dest_str, safe_dir_mode)
-                    os.chmod(dest_str, safe_dir_mode)
-                    verified_dirs[parts] = dest_str
-                elif is_reg:
-                    if member.size < 0:
-                        raise UpdaterError(
-                            f"Negative file size in archive {archive_name}: {member.name!r}"
-                        )
-                    if total_bytes + member.size > max_extracted_bytes:
-                        raise UpdaterError(
-                            f"Extracted archive {archive_name} exceeds maximum allowed size ({max_extracted_bytes} bytes)"
-                        )
-                    src = tf.extractfile(member)
-                    if src is None:
-                        raise UpdaterError(
-                            f"Failed to read member {member.name!r} from archive {archive_name}"
-                        )
-                    safe_file_mode = base_mode | 0o600
-                    file_bytes = 0
-                    with src:
-                        try:
-                            fd = os.open(dest_str, open_flags, safe_file_mode)
-                        except FileExistsError:
-                            if os.path.islink(dest_str) or os.path.isdir(dest_str):
+                        if os.path.exists(dest_str):
+                            if not os.path.isdir(dest_str):
                                 raise UpdaterError(
-                                    f"Refusing unsafe file target in archive {archive_name}: {member.name!r}"
-                                ) from None
-                            os.unlink(dest_str)
-                            fd = os.open(dest_str, open_flags, safe_file_mode)
-                        try:
-                            os.fchmod(fd, safe_file_mode)
-                            while True:
-                                remaining = max_extracted_bytes - total_bytes + 1
-                                chunk = src.read(min(262_144, remaining))
-                                if not chunk:
-                                    break
-                                chunk_len = len(chunk)
-                                file_bytes += chunk_len
-                                total_bytes += chunk_len
-                                if total_bytes > max_extracted_bytes:
-                                    raise UpdaterError(
-                                        f"Extracted archive {archive_name} exceeds maximum allowed size ({max_extracted_bytes} bytes)"
-                                    )
-                                _write_fd_all(fd, chunk)
-                        finally:
-                            os.close(fd)
-                    if file_bytes != member.size:
-                        raise UpdaterError(
-                            f"Truncated member {member.name!r} in archive {archive_name}"
-                        )
-                elif is_sym:
-                    _validate_tar_symlink_target(
-                        parent_parts,
-                        parent_dir_str,
-                        extract_dir_resolved,
-                        member.name,
-                        member.linkname,
-                        archive_name,
-                    )
-                    if os.path.isdir(dest_str) and not os.path.islink(dest_str):
-                        raise UpdaterError(
-                            f"Symlink collides with existing directory in archive {archive_name}: {member.name!r}"
-                        )
-                    if os.path.islink(dest_str) or os.path.exists(dest_str):
-                        os.unlink(dest_str)
-                    os.symlink(member.linkname, dest_str)
-                    extracted_symlinks.append((Path(dest_str), member.name, member.linkname))
-                else:
-                    target_parts = _normalize_tar_rel_parts(
-                        member.linkname, archive_name, allow_empty=False
-                    )
-                    target_cursor = extract_dir_resolved
-                    for part in target_parts:
-                        target_cursor = target_cursor / part
-                        if target_cursor.is_symlink():
+                                    f"Directory collides with existing file in archive {archive_name}: {member.name!r}"
+                                )
+                        else:
+                            os.mkdir(dest_str, safe_dir_mode)
+                        os.chmod(dest_str, safe_dir_mode)
+                        verified_dirs[parts] = dest_str
+                    elif is_reg:
+                        if member.size < 0:
                             raise UpdaterError(
-                                f"Hardlink traverses symlink in archive {archive_name}: "
+                                f"Negative file size in archive {archive_name}: {member.name!r}"
+                            )
+                        if total_bytes + member.size > max_extracted_bytes:
+                            raise UpdaterError(
+                                f"Extracted archive {archive_name} exceeds maximum allowed size ({max_extracted_bytes} bytes)"
+                            )
+                        src = tf.extractfile(member)
+                        if src is None:
+                            raise UpdaterError(
+                                f"Failed to read member {member.name!r} from archive {archive_name}"
+                            )
+                        safe_file_mode = base_mode | 0o600
+                        file_bytes = 0
+                        with src:
+                            try:
+                                fd = os.open(dest_str, open_flags, safe_file_mode)
+                            except FileExistsError:
+                                if os.path.islink(dest_str) or os.path.isdir(dest_str):
+                                    raise UpdaterError(
+                                        f"Refusing unsafe file target in archive {archive_name}: {member.name!r}"
+                                    ) from None
+                                os.unlink(dest_str)
+                                fd = os.open(dest_str, open_flags, safe_file_mode)
+                            try:
+                                os.fchmod(fd, safe_file_mode)
+                                while True:
+                                    remaining = max_extracted_bytes - total_bytes + 1
+                                    chunk = src.read(min(262_144, max_single_read, remaining))
+                                    if not chunk:
+                                        break
+                                    chunk_len = len(chunk)
+                                    file_bytes += chunk_len
+                                    total_bytes += chunk_len
+                                    if total_bytes > max_extracted_bytes:
+                                        raise UpdaterError(
+                                            f"Extracted archive {archive_name} exceeds maximum allowed size ({max_extracted_bytes} bytes)"
+                                        )
+                                    _write_fd_all(fd, chunk)
+                            finally:
+                                os.close(fd)
+                        if file_bytes != member.size:
+                            raise UpdaterError(
+                                f"Truncated member {member.name!r} in archive {archive_name}"
+                            )
+                    elif is_sym:
+                        _validate_tar_symlink_target(
+                            parent_parts,
+                            parent_dir_str,
+                            extract_dir_resolved,
+                            member.name,
+                            member.linkname,
+                            archive_name,
+                        )
+                        if os.path.isdir(dest_str) and not os.path.islink(dest_str):
+                            raise UpdaterError(
+                                f"Symlink collides with existing directory in archive {archive_name}: {member.name!r}"
+                            )
+                        if os.path.islink(dest_str) or os.path.exists(dest_str):
+                            os.unlink(dest_str)
+                        os.symlink(member.linkname, dest_str)
+                        extracted_symlinks.append((Path(dest_str), member.name, member.linkname))
+                    else:
+                        target_parts = _normalize_tar_rel_parts(
+                            member.linkname, archive_name, allow_empty=False
+                        )
+                        target_cursor = extract_dir_resolved
+                        for part in target_parts:
+                            target_cursor = target_cursor / part
+                            if target_cursor.is_symlink():
+                                raise UpdaterError(
+                                    f"Hardlink traverses symlink in archive {archive_name}: "
+                                    f"{member.name!r} -> {member.linkname!r}"
+                                )
+                        if (
+                            not target_cursor.is_file()
+                            or not target_cursor.resolve().is_relative_to(extract_dir_resolved)
+                        ):
+                            raise UpdaterError(
+                                f"Hardlink target invalid in archive {archive_name}: "
                                 f"{member.name!r} -> {member.linkname!r}"
                             )
-                    if (
-                        not target_cursor.is_file()
-                        or not target_cursor.resolve().is_relative_to(extract_dir_resolved)
-                    ):
-                        raise UpdaterError(
-                            f"Hardlink target invalid in archive {archive_name}: "
-                            f"{member.name!r} -> {member.linkname!r}"
-                        )
-                    if os.path.islink(dest_str) or os.path.isdir(dest_str):
-                        raise UpdaterError(
-                            f"Refusing unsafe hardlink target in archive {archive_name}: {member.name!r}"
-                        )
-                    if os.path.exists(dest_str):
-                        os.unlink(dest_str)
-                    os.link(target_cursor, dest_str)
+                        if os.path.islink(dest_str) or os.path.isdir(dest_str):
+                            raise UpdaterError(
+                                f"Refusing unsafe hardlink target in archive {archive_name}: {member.name!r}"
+                            )
+                        if os.path.exists(dest_str):
+                            os.unlink(dest_str)
+                        os.link(target_cursor, dest_str)
 
             # Drain trailing tar zero-padding so gzip verifies CRC32/ISIZE trailer.
-            if tf.fileobj is not None:
-                trailing_read = 0
-                while True:
-                    chunk = tf.fileobj.read(
-                        min(DOWNLOAD_CHUNK_SIZE, MAX_TAR_TRAILING_BYTES - trailing_read + 1)
+            trailing_read = 0
+            while True:
+                chunk = gz_fh.read(
+                    min(DOWNLOAD_CHUNK_SIZE, MAX_TAR_TRAILING_BYTES - trailing_read + 1)
+                )
+                if not chunk:
+                    break
+                trailing_read += len(chunk)
+                if trailing_read > MAX_TAR_TRAILING_BYTES:
+                    raise UpdaterError(
+                        f"Archive {archive_name} contains excessive trailing data after tar EOF"
                     )
-                    if not chunk:
-                        break
-                    trailing_read += len(chunk)
-                    if trailing_read > MAX_TAR_TRAILING_BYTES:
-                        raise UpdaterError(
-                            f"Archive {archive_name} contains excessive trailing data after tar EOF"
-                        )
     except UpdaterError:
         raise
-    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error) as exc:
+    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error, RecursionError) as exc:
         raise UpdaterError(f"Failed to extract {archive_name}: {exc}") from exc
 
     for sym_path, sym_name, sym_linkname in extracted_symlinks:
@@ -1197,6 +1273,21 @@ def _find_asar_file(
     return None
 
 
+def _read_bounded_file(path: Path, max_bytes: int, label: str) -> bytes:
+    try:
+        with open(path, "rb") as fh:
+            if os.fstat(fh.fileno()).st_size > max_bytes:
+                raise UpdaterError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+            data = fh.read(max_bytes + 1)
+    except UpdaterError:
+        raise
+    except OSError as exc:
+        raise UpdaterError(f"Failed to read {label}: {exc}") from exc
+    if len(data) > max_bytes:
+        raise UpdaterError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+    return data
+
+
 def extract_hub_icon_from_asar(
     asar_path: Path,
     *,
@@ -1209,12 +1300,13 @@ def extract_hub_icon_from_asar(
     if bundle_dir is not None and not asar_path.resolve().is_relative_to(bundle_dir.resolve()):
         raise UpdaterError(f"Hub ASAR archive escapes bundle directory: {asar_path}")
 
-    file_size = asar_path.stat().st_size
-    if file_size < 16:
-        raise UpdaterError(f"Corrupt or truncated ASAR archive: {asar_path}")
-
     with open(asar_path, "rb") as fh:
+        file_size = os.fstat(fh.fileno()).st_size
+        if file_size < 16:
+            raise UpdaterError(f"Corrupt or truncated ASAR archive: {asar_path}")
         prefix = fh.read(16)
+        if len(prefix) != 16:
+            raise UpdaterError(f"Corrupt or truncated ASAR archive: {asar_path}")
         pickle_magic, header_size, _header_obj_size, json_size = struct.unpack("<IIII", prefix)
         payload_base = 8 + header_size
         if pickle_magic != 4:
@@ -1232,6 +1324,8 @@ def extract_hub_icon_from_asar(
             raise UpdaterError(f"Invalid ASAR header sizes in {asar_path}")
 
         raw_header = fh.read(json_size)
+        if len(raw_header) != json_size:
+            raise UpdaterError(f"Corrupt or truncated ASAR header in {asar_path}")
         try:
             header = json.loads(raw_header.decode("utf-8"))
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
@@ -1268,11 +1362,9 @@ def extract_hub_icon_from_asar(
                 raise UpdaterError(f"Unpacked icon not found at {unpacked_path}")
             if not unpacked_path.resolve().is_relative_to(unpacked_root_resolved):
                 raise UpdaterError(f"Unpacked icon escapes {unpacked_root}: {unpacked_path}")
-            if unpacked_path.stat().st_size > MAX_ICON_BYTES:
-                raise UpdaterError(
-                    f"Unpacked icon at {unpacked_path} exceeds maximum allowed size ({MAX_ICON_BYTES} bytes)"
-                )
-            icon_bytes = unpacked_path.read_bytes()
+            icon_bytes = _read_bounded_file(
+                unpacked_path, MAX_ICON_BYTES, f"Unpacked icon at {unpacked_path}"
+            )
         else:
             raw_size = entry.get("size")
             raw_offset = entry.get("offset")
@@ -1302,6 +1394,8 @@ def extract_hub_icon_from_asar(
                 raise UpdaterError(f"ASAR icon.png slice out of bounds in {asar_path}")
             fh.seek(payload_base + offset)
             icon_bytes = fh.read(raw_size)
+            if len(icon_bytes) != raw_size:
+                raise UpdaterError(f"Truncated ASAR icon.png payload in {asar_path}")
 
     if not icon_bytes.startswith(PNG_MAGIC):
         raise UpdaterError(f"Extracted Hub icon from {asar_path} is not a valid PNG")
@@ -1325,11 +1419,7 @@ def extract_icon(variant_key: str, bundle_dir: Path) -> bytes:
             raise UpdaterError(f"IDE icon not found at {icon_file}")
         if not icon_file.resolve().is_relative_to(bundle_dir.resolve()):
             raise UpdaterError(f"IDE icon path escapes bundle directory: {icon_file}")
-        if icon_file.stat().st_size > MAX_ICON_BYTES:
-            raise UpdaterError(
-                f"IDE icon at {icon_file} exceeds maximum allowed size ({MAX_ICON_BYTES} bytes)"
-            )
-        icon_bytes = icon_file.read_bytes()
+        icon_bytes = _read_bounded_file(icon_file, MAX_ICON_BYTES, f"IDE icon at {icon_file}")
         if not icon_bytes.startswith(PNG_MAGIC):
             raise UpdaterError(f"IDE icon at {icon_file} is not a valid PNG")
         return icon_bytes

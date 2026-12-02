@@ -7,6 +7,7 @@ import dataclasses
 import email.message
 import errno
 import fcntl
+import gzip
 import hashlib
 import http.client
 import io
@@ -956,6 +957,49 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         installed_dir_37 = self.paths.versions_dir("app") / "2.37.0"
         self.assertTrue((installed_dir_37 / "version.txt").is_file())
         self.assertEqual((installed_dir_37 / "version.txt").read_text(encoding="utf-8"), "2.37.0\n")
+
+    def test_extract_tarball_rejects_pax_bomb_stacked_pax_recursion_and_excess_trailing(self) -> None:
+        # 1. Oversized XHDTYPE PAX header (2 MiB) is rejected by _BoundedTarStream before full read
+        pax_bomb = self.root / "pax-bomb.tar.gz"
+        with gzip.open(pax_bomb, "wb") as gz:
+            ti = tarfile.TarInfo("PaxHeader/x")
+            ti.type = tarfile.XHDTYPE
+            ti.size = 2 * 1024 * 1024
+            gz.write(ti.tobuf(tarfile.PAX_FORMAT))
+            gz.write(b"\x00" * (2 * 1024 * 1024))
+            gz.write(b"\x00" * 1024)
+        with self.assertRaises(cli.UpdaterError):
+            cli.extract_tarball(pax_bomb, self.root / "out-pax-bomb", max_extracted_bytes=1024)
+
+        # 2. Stacked XHDTYPE headers hitting Python recursion limit wrap RecursionError in UpdaterError
+        stacked_pax = self.root / "stacked-pax.tar.gz"
+        with gzip.open(stacked_pax, "wb") as gz:
+            hdr_ti = tarfile.TarInfo("PaxHeader/r")
+            hdr_ti.type = tarfile.XHDTYPE
+            hdr_ti.size = 0
+            hdr_buf = hdr_ti.tobuf(tarfile.PAX_FORMAT)
+            for _ in range(1200):
+                gz.write(hdr_buf)
+            gz.write(b"\x00" * 1024)
+        with self.assertRaises(cli.UpdaterError):
+            cli.extract_tarball(stacked_pax, self.root / "out-stacked-pax")
+
+        # 3. Excessive trailing data (> MAX_TAR_TRAILING_BYTES) after tar EOF raises UpdaterError
+        trailing_tgz = self.root / "excess-trailing.tar.gz"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:") as tf:
+            d = tarfile.TarInfo("Antigravity")
+            d.type = tarfile.DIRTYPE
+            tf.addfile(d)
+            f = tarfile.TarInfo("Antigravity/antigravity")
+            f.size = 4
+            tf.addfile(f, io.BytesIO(b"bin\n"))
+        with gzip.open(trailing_tgz, "wb") as gz:
+            gz.write(buf.getvalue())
+            gz.write(b"\x00" * (cli.MAX_TAR_TRAILING_BYTES + 4096))
+        with self.assertRaises(cli.UpdaterError) as ctx_trail:
+            cli.extract_tarball(trailing_tgz, self.root / "out-excess-trailing")
+        self.assertIn("excessive trailing data", str(ctx_trail.exception))
 
     def test_download_invalid_content_length_and_multi_chunk_over_64kib(self) -> None:
         # 1. _read_bounded ignores non-numeric Content-Length and still reads valid JSON
@@ -2983,6 +3027,53 @@ class TestIconExtraction(BaseUpdaterTestCase):
         with self.assertRaises(cli.UpdaterError) as ide_size_ctx:
             cli.extract_icon("ide", ide_bundle)
         self.assertIn("maximum allowed size", str(ide_size_ctx.exception))
+
+        # 9. Short reads in ASAR prefix/header/payload raise UpdaterError cleanly
+        valid_asar = self.root / "short-read.asar"
+        valid_asar.write_bytes(
+            build_asar({"icon.png": {"size": len(FAKE_PNG), "offset": "0"}}, FAKE_PNG)
+        )
+        real_open = open
+
+        class ShortReadFile:
+            def __init__(self, inner: io.BufferedReader, truncate_call: int) -> None:
+                self._inner = inner
+                self._truncate_call = truncate_call
+                self._calls = 0
+
+            def fileno(self) -> int:
+                return self._inner.fileno()
+
+            def seek(self, pos: int, whence: int = 0) -> int:
+                return self._inner.seek(pos, whence)
+
+            def read(self, n: int = -1) -> bytes:
+                self._calls += 1
+                data = self._inner.read(n)
+                if self._calls == self._truncate_call:
+                    return data[:-1]
+                return data
+
+            def __enter__(self) -> ShortReadFile:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self._inner.close()
+
+        for call_idx in (1, 2, 3):
+            with self.subTest(short_read_call=call_idx):
+                def _open_short(
+                    p: object, mode: str = "r", *a: object, _idx: int = call_idx, **kw: object
+                ) -> object:
+                    if Path(str(p)) == valid_asar and "b" in mode:
+                        return ShortReadFile(real_open(p, mode, *a, **kw), _idx)
+                    return real_open(p, mode, *a, **kw)
+
+                with (
+                    mock.patch("builtins.open", side_effect=_open_short),
+                    self.assertRaises(cli.UpdaterError),
+                ):
+                    cli.extract_hub_icon_from_asar(valid_asar)
 
 
 class TestDesktopIntegration(BaseUpdaterTestCase):

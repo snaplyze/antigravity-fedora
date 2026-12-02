@@ -79,15 +79,19 @@ trap 'exit 143' TERM
 is_trusted_local_cli() {
     local cli_path="$1"
     local dir_path="$2"
+    local target=""
     local perm=""
     local other_perm=""
     [[ -n "$dir_path" && -d "$dir_path" && ! -L "$dir_path" && -O "$dir_path" ]] || return 1
     [[ -f "$cli_path" && ! -L "$cli_path" && -O "$cli_path" ]] || return 1
     command -v stat >/dev/null 2>&1 || return 1
-    perm="$(stat -c '%a' -- "$dir_path" 2>/dev/null)" || return 1
-    [[ "$perm" =~ ^[0-7]+$ ]] || return 1
-    other_perm="${perm: -1}"
-    [[ "$other_perm" != [2367] ]]
+    for target in "$dir_path" "$cli_path"; do
+        perm="$(stat -c '%a' -- "$target" 2>/dev/null)" || return 1
+        [[ "$perm" =~ ^[0-7]+$ ]] || return 1
+        other_perm="${perm: -1}"
+        [[ "$other_perm" != [2367] ]] || return 1
+    done
+    return 0
 }
 
 SCRIPT_DIR=""

@@ -531,7 +531,44 @@ class TestInstallShim(ShimTestCase):
         self.assertEqual(self.read_stub_record()["tag"], "verified-remote")
         self.assertEqual(len(self.read_curl_calls()), 2)
 
-        # 3. Clean user-owned 0o755 and Fedora UPG 0o775 clone dirs still use local sibling
+        # 3. World-writable sibling CLI (0o777 / 0o666) inside a 0o755 dir is rejected
+        for mode_label, cli_mode in (("cli_0777", 0o777), ("cli_0666", 0o666)):
+            with self.subTest(cli_mode=mode_label):
+                if self.record.exists():
+                    self.record.unlink()
+                ww_cli_dir = self.make_clone_dir(
+                    INSTALL_SH, "planted-ww-cli", dirname=f"ww-cli-{mode_label}"
+                )
+                os.chmod(ww_cli_dir, 0o755)
+                os.chmod(ww_cli_dir / "antigravity-update", cli_mode)
+                self.install_mock_curl(
+                    release_dir,
+                    latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+                )
+                res_ww = self.run_shim(ww_cli_dir / "install.sh", ["--mode", "app", "--dry-run"])
+                self.assertEqual(res_ww.returncode, 0, res_ww.stderr)
+                self.assertEqual(self.read_stub_record()["tag"], "verified-remote")
+                self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 4. Missing stat on PATH fails closed and falls back to verified download
+        if self.record.exists():
+            self.record.unlink()
+        no_stat_dir = self.make_clone_dir(INSTALL_SH, "planted-no-stat", dirname="no-stat-install")
+        os.chmod(no_stat_dir, 0o755)
+        self.install_mock_curl(
+            release_dir,
+            latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+        )
+        res_nostat = self.run_shim(
+            no_stat_dir / "install.sh",
+            ["--mode", "app", "--dry-run"],
+            extra_env={"PATH": f"{self.mock_bin}:{self.make_path_without('stat', 'curl')}"},
+        )
+        self.assertEqual(res_nostat.returncode, 0, res_nostat.stderr)
+        self.assertEqual(self.read_stub_record()["tag"], "verified-remote")
+        self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 5. Clean user-owned 0o755 and Fedora UPG 0o775 clone dirs still use local sibling
         for mode_label, dir_mode in (("mode_0755", 0o755), ("mode_0775", 0o775)):
             with self.subTest(trusted_mode=mode_label):
                 if self.record.exists():
@@ -928,7 +965,46 @@ class TestUninstallShim(ShimTestCase):
         self.assertEqual(self.read_stub_record()["tag"], "verified-remote-uninstall")
         self.assertEqual(len(self.read_curl_calls()), 2)
 
-        # 3. Clean user-owned 0o755 and 0o775 clone dirs still use local sibling
+        # 3. World-writable sibling CLI (0o777 / 0o666) inside a 0o755 dir is rejected
+        for mode_label, cli_mode in (("cli_0777", 0o777), ("cli_0666", 0o666)):
+            with self.subTest(cli_mode=mode_label):
+                if self.record.exists():
+                    self.record.unlink()
+                ww_cli_dir = self.make_clone_dir(
+                    UNINSTALL_SH, "planted-ww-cli", dirname=f"uninst-ww-cli-{mode_label}"
+                )
+                os.chmod(ww_cli_dir, 0o755)
+                os.chmod(ww_cli_dir / "antigravity-update", cli_mode)
+                self.install_mock_curl(
+                    release_dir,
+                    latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+                )
+                res_ww = self.run_shim(ww_cli_dir / "uninstall.sh", ["--app", "--dry-run"])
+                self.assertEqual(res_ww.returncode, 0, res_ww.stderr)
+                self.assertEqual(self.read_stub_record()["tag"], "verified-remote-uninstall")
+                self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 4. Missing stat on PATH fails closed and falls back to verified download
+        if self.record.exists():
+            self.record.unlink()
+        no_stat_dir = self.make_clone_dir(
+            UNINSTALL_SH, "planted-no-stat", dirname="uninst-no-stat"
+        )
+        os.chmod(no_stat_dir, 0o755)
+        self.install_mock_curl(
+            release_dir,
+            latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+        )
+        res_nostat = self.run_shim(
+            no_stat_dir / "uninstall.sh",
+            ["--app", "--dry-run"],
+            extra_env={"PATH": f"{self.mock_bin}:{self.make_path_without('stat', 'curl')}"},
+        )
+        self.assertEqual(res_nostat.returncode, 0, res_nostat.stderr)
+        self.assertEqual(self.read_stub_record()["tag"], "verified-remote-uninstall")
+        self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 5. Clean user-owned 0o755 and 0o775 clone dirs still use local sibling
         for mode_label, dir_mode in (("mode_0755", 0o755), ("mode_0775", 0o775)):
             with self.subTest(trusted_mode=mode_label):
                 if self.record.exists():
