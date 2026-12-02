@@ -9,8 +9,8 @@ Antigravity Fedora is designed around four constraints:
 - **Safe updates.** Downloads are staged, verified where possible, and activated
   with atomic symlink swaps.
 - **Small dependency surface.** The CLI uses only the Python standard library
-  (plus `tar` for archive extraction); the shell shims use `bash`, `curl`,
-  `sha256sum`, and `python3` (to invoke the CLI).
+  (including streaming archive extraction via `tarfile`); the shell shims use
+  `bash`, `curl`, `sha256sum`, `stat`, and `python3` (to invoke the CLI).
 
 ## Components
 
@@ -20,13 +20,16 @@ Antigravity Fedora is designed around four constraints:
 
 - `install.sh` is published as a GitHub Release asset (and covered by
   `SHA256SUMS`), so the canonical remote one-liner fetches it from GitHub
-  Releases rather than a mutable branch. When invoked from a clone, `install.sh`
-  uses the sibling `antigravity-update`; otherwise it resolves the latest
-  release tag, downloads `antigravity-update` and `SHA256SUMS` over HTTPS,
-  verifies the checksum, installs the CLI in `~/.local/bin`, and runs
-  `antigravity-update install`. `--dry-run` never persists the downloaded CLI.
-- `uninstall.sh` prefers the installed CLI in `~/.local/bin`, then a sibling CLI
-  from a clone, then an `antigravity-update` found on `PATH`. If none exists, it
+  Releases rather than a mutable branch. When invoked from a trusted local clone
+  (a user-owned, non-symlink, non-world-writable directory containing a
+  user-owned non-symlink `antigravity-update`), `install.sh` uses the sibling
+  `antigravity-update`; otherwise it resolves the latest release tag, downloads
+  `antigravity-update` and `SHA256SUMS` over HTTPS, verifies the checksum,
+  installs the CLI in `~/.local/bin`, and runs `antigravity-update install`.
+  `--dry-run` never persists the downloaded CLI.
+- `uninstall.sh` prefers the installed CLI in `~/.local/bin`, then a trusted
+  sibling CLI from a clone (verified with the same ownership and permission
+  checks), then an `antigravity-update` found on `PATH`. If none exists, it
   downloads and verifies the CLI in a temporary directory and runs
   `antigravity-update uninstall` without persisting it.
 - Both wrappers remove temporary downloads on exit and surface checksum
@@ -98,8 +101,10 @@ terminal. Automatic installation is opt-in via
 - Normal installs and updates never require root.
 - Release assets are verified against `SHA256SUMS`.
 - Upstream checksums are used when provided.
-- Archives are extracted only inside a dedicated staging directory, and activation
-  is a separate atomic step.
+- Archives are streamed and validated with Python's `tarfile` inside a dedicated
+  staging directory (enforcing relative containment, symlink/hardlink checks,
+  safe permissions, and member/size limits), and activation is a separate atomic
+  step.
 - State and configuration files are written with restricted permissions where
   they contain user-specific data.
 - Legacy system cleanup is the only path that may invoke `sudo`, and it always

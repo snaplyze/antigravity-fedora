@@ -1313,6 +1313,132 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         self.assertEqual(res_fail.returncode, 0)
         self.assertFalse(cli_log.exists())
 
+    def test_notification_daemon_busctl_availability_gate_and_fail_open(self) -> None:
+        self._seed_installed("app", "2.35.0")
+        routes_36, _ = hub_routes("2.36.0")
+        urlopen_36, _ = make_router(routes_36)
+        which_with_busctl = lambda name: (
+            f"/usr/bin/{name}" if name in {"notify-send", "systemd-run", "busctl"} else None
+        )
+
+        # 1. busctl lists bus without org.freedesktop.Notifications (even with near-miss prefix) ->
+        #    returns False, 0 systemd-run/notify-send calls, last_notified NOT recorded.
+        recorded: list[list[str]] = []
+
+        def run_no_daemon(cmd, **_kwargs):
+            recorded.append(list(cmd))
+            if cmd[0] == "busctl":
+                return fake_completed(
+                    cmd,
+                    0,
+                    stdout=(
+                        ":1.1 100 systemd user :1.1 user@1000.service - -\n"
+                        "org.freedesktop.Notifications.Other 200 other user :1.2 - - -\n"
+                    ),
+                )
+            return fake_completed(cmd, 0)
+
+        rc_no_daemon = cli.main(
+            ["background-check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_36,
+            run_cmd=run_no_daemon,
+            which=which_with_busctl,
+            out=io.StringIO(),
+            env={},
+            is_tty=False,
+        )
+        self.assertEqual(rc_no_daemon, 0)
+        self.assertEqual(recorded, [["busctl", "--user", "list", "--no-legend"]])
+        self.assertEqual(cli.load_state(self.paths)["last_notified"], {})
+
+        # 2. busctl returns rc=1 (no user D-Bus session) -> returns False, no dispatch, no state write
+        recorded.clear()
+
+        def run_no_bus(cmd, **_kwargs):
+            recorded.append(list(cmd))
+            if cmd[0] == "busctl":
+                return fake_completed(cmd, 1, stderr="Failed to connect to bus")
+            return fake_completed(cmd, 0)
+
+        rc_no_bus = cli.main(
+            ["background-check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_36,
+            run_cmd=run_no_bus,
+            which=which_with_busctl,
+            out=io.StringIO(),
+            env={},
+            is_tty=False,
+        )
+        self.assertEqual(rc_no_bus, 0)
+        self.assertEqual(recorded, [["busctl", "--user", "list", "--no-legend"]])
+        self.assertEqual(cli.load_state(self.paths)["last_notified"], {})
+
+        # 3. Active OR (activatable) org.freedesktop.Notifications -> dispatches and records state
+        busctl_outputs = (
+            (
+                "active",
+                "org.freedesktop.Notifications 1234 mako user :1.5 user@1000.service - -\n",
+            ),
+            (
+                "activatable",
+                "org.freedesktop.Notifications - - - (activatable) - - -\n",
+            ),
+            ("empty_stdout_fail_open", ""),
+        )
+        for label, bus_out in busctl_outputs:
+            with self.subTest(busctl=label):
+                self.paths.notify_state_path.unlink(missing_ok=True)
+                recorded.clear()
+
+                def run_present(cmd, _out=bus_out, **_kwargs):
+                    recorded.append(list(cmd))
+                    if cmd[0] == "busctl":
+                        return fake_completed(cmd, 0, stdout=_out)
+                    return fake_completed(cmd, 0)
+
+                rc = cli.main(
+                    ["background-check"],
+                    paths=self.paths,
+                    machine="x86_64",
+                    urlopen=urlopen_36,
+                    run_cmd=run_present,
+                    which=which_with_busctl,
+                    out=io.StringIO(),
+                    env={},
+                    is_tty=False,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual([c[0] for c in recorded], ["busctl", "systemd-run"])
+                self.assertEqual(cli.load_state(self.paths)["last_notified"], {"app": "2.36.0"})
+
+        # 4. busctl absent OR raises OSError / TimeoutExpired -> fails open cleanly
+        for label, which_fn, exc in (
+            ("missing_busctl", lambda n: f"/usr/bin/{n}" if n in {"notify-send", "systemd-run"} else None, None),
+            ("busctl_oserror", which_with_busctl, OSError("exec failed")),
+            ("busctl_timeout", which_with_busctl, subprocess.TimeoutExpired(["busctl"], 5)),
+        ):
+            with self.subTest(fail_open=label):
+                recorded.clear()
+
+                def run_fail_open(cmd, _exc=exc, **_kwargs):
+                    recorded.append(list(cmd))
+                    if cmd[0] == "busctl" and _exc is not None:
+                        raise _exc
+                    return fake_completed(cmd, 0)
+
+                ok = cli.dispatch_update_notification(
+                    {"app": "2.36.0"},
+                    self.paths,
+                    run_cmd=run_fail_open,
+                    which=which_fn,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(recorded[-1][0], "systemd-run")
+
 
 class TestNotifyWaitTerminalAndDesktopAction(BaseDay2TestCase):
     def test_notify_wait_click_dismiss_and_timeout(self) -> None:

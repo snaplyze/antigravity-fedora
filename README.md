@@ -24,7 +24,7 @@ Unofficial installer and updater for **Antigravity 2.0** and **Antigravity IDE**
 
 - A current Fedora release (Workstation, Silverblue, Kinoite, or another Fedora desktop) on `x86_64` or `aarch64`.
 - Python 3.10 or newer.
-- `curl`, `sha256sum`, and `tar`.
+- `curl`, `sha256sum`, and `stat` (for the bootstrap shell shims).
 - `~/.local/bin` on your `PATH`.
 - A systemd user session for the background timer and notifications (optional).
 

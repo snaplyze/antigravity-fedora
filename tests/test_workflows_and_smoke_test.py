@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import unittest
 import urllib.error
 from pathlib import Path
@@ -1314,6 +1315,32 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn(f"[FAIL] {variant}:", output)
                 self.assertIn(f"missing binary {expected_bin}", output)
+
+        # Symlinked binary in extracted bundle is also rejected by smoke test
+        sym_buf = io.BytesIO()
+        with tarfile.open(fileobj=sym_buf, mode="w:gz") as tf:
+            real_bin = b"#!/bin/sh\n"
+            info_real = tarfile.TarInfo("Antigravity IDE/real-bin")
+            info_real.size = len(real_bin)
+            info_real.mode = 0o755
+            tf.addfile(info_real, io.BytesIO(real_bin))
+
+            sym_bin = tarfile.TarInfo("Antigravity IDE/antigravity-ide")
+            sym_bin.type = tarfile.SYMTYPE
+            sym_bin.linkname = "real-bin"
+            tf.addfile(sym_bin)
+
+            png = b"\x89PNG\r\n\x1a\nfake"
+            icon_info = tarfile.TarInfo("Antigravity IDE/resources/app/resources/linux/code.png")
+            icon_info.size = len(png)
+            icon_info.mode = 0o644
+            tf.addfile(icon_info, io.BytesIO(png))
+
+        sym_urlopen, _ = self._make_mock_urlopen(ide_tarball=sym_buf.getvalue())
+        sym_out = io.StringIO()
+        rc_sym = smoke_test.main(["--variant", "ide"], urlopen=sym_urlopen, out=sym_out, cli=cli)
+        self.assertEqual(rc_sym, 1)
+        self.assertIn("symlinked binary antigravity-ide", sym_out.getvalue())
 
     def test_content_length_requirement_driven_by_release_sha256(self) -> None:
         # IDE provides SHA-256, so missing Content-Length still succeeds.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import stat
 import unittest
@@ -465,8 +466,9 @@ class TestInstallShim(ShimTestCase):
         self.assertEqual(recorded_dry["tag"], "nonexec-dry")
         self.assertEqual(recorded_dry["argv"], ["install", "--dry-run", "--mode", "app"])
 
-        # 2. SOURCE_CLI -ef TARGET_CLI skips staging/copy and preserves inode
+        # 2. SOURCE_CLI -ef TARGET_CLI (hardlink to same inode) skips staging/copy and preserves inode
         self.record.unlink()
+        self.install_mock_curl(None)
         local_bin = self.home / ".local" / "bin"
         local_bin.mkdir(parents=True)
         target_cli = local_bin / "antigravity-update"
@@ -478,14 +480,108 @@ class TestInstallShim(ShimTestCase):
         (same_dir / "install.sh").write_text(
             INSTALL_SH.read_text(encoding="utf-8"), encoding="utf-8"
         )
-        (same_dir / "antigravity-update").symlink_to(target_cli)
+        os.link(target_cli, same_dir / "antigravity-update")
 
         res_same = self.run_shim(same_dir / "install.sh", ["--mode", "app", "--force"])
         self.assertEqual(res_same.returncode, 0, res_same.stderr)
         self.assertEqual(target_cli.stat().st_ino, orig_ino)
+        self.assertEqual(self.read_curl_calls(), [])
         recorded_same = self.read_stub_record()
         self.assertEqual(recorded_same["tag"], "same-inode")
         self.assertEqual(recorded_same["argv"], ["install", "--mode", "app", "--force"])
+
+    def test_untrusted_local_sibling_falls_back_to_verified_download_and_safe_modes_work(self) -> None:
+        release_dir = self.root / "release-trusted-fallback"
+        write_release_dir(release_dir, tag="verified-remote")
+
+        # 1. World-writable directory (0o1777 and 0o777) rejects planted sibling and downloads verified CLI
+        for mode_label, dir_mode in (("sticky_1777", 0o1777), ("world_0777", 0o777)):
+            with self.subTest(dir_mode=mode_label):
+                if self.record.exists():
+                    self.record.unlink()
+                untrusted_dir = self.make_clone_dir(
+                    INSTALL_SH, "planted-sibling", dirname=f"untrusted-{mode_label}"
+                )
+                os.chmod(untrusted_dir, dir_mode)
+                self.assertTrue(stat.S_IMODE(untrusted_dir.stat().st_mode) & stat.S_IWOTH)
+                self.install_mock_curl(
+                    release_dir,
+                    latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+                )
+                res = self.run_shim(untrusted_dir / "install.sh", ["--mode", "app", "--dry-run"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(self.read_stub_record()["tag"], "verified-remote")
+                self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 2. Symlinked sibling CLI is rejected and falls back to verified download
+        if self.record.exists():
+            self.record.unlink()
+        sym_dir = self.root / "sym-sibling-install"
+        sym_dir.mkdir()
+        (sym_dir / "install.sh").write_text(INSTALL_SH.read_text(encoding="utf-8"), encoding="utf-8")
+        planted = self.root / "planted-real-cli"
+        write_stub_cli(planted, "planted-symlink")
+        (sym_dir / "antigravity-update").symlink_to(planted)
+        self.install_mock_curl(
+            release_dir,
+            latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+        )
+        res_sym = self.run_shim(sym_dir / "install.sh", ["--mode", "app", "--dry-run"])
+        self.assertEqual(res_sym.returncode, 0, res_sym.stderr)
+        self.assertEqual(self.read_stub_record()["tag"], "verified-remote")
+        self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 3. World-writable sibling CLI (0o777 / 0o666) inside a 0o755 dir is rejected
+        for mode_label, cli_mode in (("cli_0777", 0o777), ("cli_0666", 0o666)):
+            with self.subTest(cli_mode=mode_label):
+                if self.record.exists():
+                    self.record.unlink()
+                ww_cli_dir = self.make_clone_dir(
+                    INSTALL_SH, "planted-ww-cli", dirname=f"ww-cli-{mode_label}"
+                )
+                os.chmod(ww_cli_dir, 0o755)
+                os.chmod(ww_cli_dir / "antigravity-update", cli_mode)
+                self.install_mock_curl(
+                    release_dir,
+                    latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+                )
+                res_ww = self.run_shim(ww_cli_dir / "install.sh", ["--mode", "app", "--dry-run"])
+                self.assertEqual(res_ww.returncode, 0, res_ww.stderr)
+                self.assertEqual(self.read_stub_record()["tag"], "verified-remote")
+                self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 4. Missing stat on PATH fails closed and falls back to verified download
+        if self.record.exists():
+            self.record.unlink()
+        no_stat_dir = self.make_clone_dir(INSTALL_SH, "planted-no-stat", dirname="no-stat-install")
+        os.chmod(no_stat_dir, 0o755)
+        self.install_mock_curl(
+            release_dir,
+            latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+        )
+        res_nostat = self.run_shim(
+            no_stat_dir / "install.sh",
+            ["--mode", "app", "--dry-run"],
+            extra_env={"PATH": f"{self.mock_bin}:{self.make_path_without('stat', 'curl')}"},
+        )
+        self.assertEqual(res_nostat.returncode, 0, res_nostat.stderr)
+        self.assertEqual(self.read_stub_record()["tag"], "verified-remote")
+        self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 5. Clean user-owned 0o755 and Fedora UPG 0o775 clone dirs still use local sibling
+        for mode_label, dir_mode in (("mode_0755", 0o755), ("mode_0775", 0o775)):
+            with self.subTest(trusted_mode=mode_label):
+                if self.record.exists():
+                    self.record.unlink()
+                trusted_dir = self.make_clone_dir(
+                    INSTALL_SH, f"trusted-{mode_label}", dirname=f"trusted-{mode_label}"
+                )
+                os.chmod(trusted_dir, dir_mode)
+                self.install_mock_curl(None)
+                res_ok = self.run_shim(trusted_dir / "install.sh", ["--mode", "app", "--dry-run"])
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+                self.assertEqual(self.read_stub_record()["tag"], f"trusted-{mode_label}")
+                self.assertEqual(self.read_curl_calls(), [])
 
 
 class TestUninstallShim(ShimTestCase):
@@ -825,6 +921,103 @@ class TestUninstallShim(ShimTestCase):
         recorded = self.read_stub_record()
         self.assertEqual(recorded["tag"], "nonexec-uninstall")
         self.assertEqual(recorded["argv"], ["uninstall", "--both", "--dry-run"])
+
+    def test_untrusted_local_sibling_falls_back_to_verified_download_and_safe_modes_work(self) -> None:
+        release_dir = self.root / "release-uninstall-fallback"
+        write_release_dir(release_dir, tag="verified-remote-uninstall")
+
+        # 1. World-writable directory (0o1777 and 0o777) ignores planted sibling and downloads verified CLI
+        for mode_label, dir_mode in (("sticky_1777", 0o1777), ("world_0777", 0o777)):
+            with self.subTest(dir_mode=mode_label):
+                if self.record.exists():
+                    self.record.unlink()
+                untrusted_dir = self.make_clone_dir(
+                    UNINSTALL_SH, "planted-sibling", dirname=f"uninst-untrusted-{mode_label}"
+                )
+                os.chmod(untrusted_dir, dir_mode)
+                self.assertTrue(stat.S_IMODE(untrusted_dir.stat().st_mode) & stat.S_IWOTH)
+                self.install_mock_curl(
+                    release_dir,
+                    latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+                )
+                res = self.run_shim(untrusted_dir / "uninstall.sh", ["--app", "--dry-run"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(self.read_stub_record()["tag"], "verified-remote-uninstall")
+                self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 2. Symlinked sibling CLI is rejected and falls back to verified download
+        if self.record.exists():
+            self.record.unlink()
+        sym_dir = self.root / "sym-sibling-uninstall"
+        sym_dir.mkdir()
+        (sym_dir / "uninstall.sh").write_text(
+            UNINSTALL_SH.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        planted = self.root / "planted-uninstall-cli"
+        write_stub_cli(planted, "planted-symlink")
+        (sym_dir / "antigravity-update").symlink_to(planted)
+        self.install_mock_curl(
+            release_dir,
+            latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+        )
+        res_sym = self.run_shim(sym_dir / "uninstall.sh", ["--app", "--dry-run"])
+        self.assertEqual(res_sym.returncode, 0, res_sym.stderr)
+        self.assertEqual(self.read_stub_record()["tag"], "verified-remote-uninstall")
+        self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 3. World-writable sibling CLI (0o777 / 0o666) inside a 0o755 dir is rejected
+        for mode_label, cli_mode in (("cli_0777", 0o777), ("cli_0666", 0o666)):
+            with self.subTest(cli_mode=mode_label):
+                if self.record.exists():
+                    self.record.unlink()
+                ww_cli_dir = self.make_clone_dir(
+                    UNINSTALL_SH, "planted-ww-cli", dirname=f"uninst-ww-cli-{mode_label}"
+                )
+                os.chmod(ww_cli_dir, 0o755)
+                os.chmod(ww_cli_dir / "antigravity-update", cli_mode)
+                self.install_mock_curl(
+                    release_dir,
+                    latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+                )
+                res_ww = self.run_shim(ww_cli_dir / "uninstall.sh", ["--app", "--dry-run"])
+                self.assertEqual(res_ww.returncode, 0, res_ww.stderr)
+                self.assertEqual(self.read_stub_record()["tag"], "verified-remote-uninstall")
+                self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 4. Missing stat on PATH fails closed and falls back to verified download
+        if self.record.exists():
+            self.record.unlink()
+        no_stat_dir = self.make_clone_dir(
+            UNINSTALL_SH, "planted-no-stat", dirname="uninst-no-stat"
+        )
+        os.chmod(no_stat_dir, 0o755)
+        self.install_mock_curl(
+            release_dir,
+            latest_url="https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+        )
+        res_nostat = self.run_shim(
+            no_stat_dir / "uninstall.sh",
+            ["--app", "--dry-run"],
+            extra_env={"PATH": f"{self.mock_bin}:{self.make_path_without('stat', 'curl')}"},
+        )
+        self.assertEqual(res_nostat.returncode, 0, res_nostat.stderr)
+        self.assertEqual(self.read_stub_record()["tag"], "verified-remote-uninstall")
+        self.assertEqual(len(self.read_curl_calls()), 2)
+
+        # 5. Clean user-owned 0o755 and 0o775 clone dirs still use local sibling
+        for mode_label, dir_mode in (("mode_0755", 0o755), ("mode_0775", 0o775)):
+            with self.subTest(trusted_mode=mode_label):
+                if self.record.exists():
+                    self.record.unlink()
+                trusted_dir = self.make_clone_dir(
+                    UNINSTALL_SH, f"trusted-{mode_label}", dirname=f"uninst-trusted-{mode_label}"
+                )
+                os.chmod(trusted_dir, dir_mode)
+                self.install_mock_curl(None)
+                res_ok = self.run_shim(trusted_dir / "uninstall.sh", ["--app", "--dry-run"])
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+                self.assertEqual(self.read_stub_record()["tag"], f"trusted-{mode_label}")
+                self.assertEqual(self.read_curl_calls(), [])
 
 
 class TestReadme(unittest.TestCase):
