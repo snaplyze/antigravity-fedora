@@ -268,6 +268,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
             [
                 ["systemctl", "--user", "disable", "--now", "antigravity-update.timer"],
                 ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "stop", "antigravity-notify.service"],
             ],
         )
 
@@ -290,10 +291,12 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
 
         def fake_run(cmd, **_kwargs):
             recorded.append(list(cmd))
-            if "is-enabled" in cmd:
-                return fake_completed(cmd, 0, stdout="enabled\n")
-            if "is-active" in cmd:
-                return fake_completed(cmd, 0, stdout="active\n")
+            if "show" in cmd:
+                return fake_completed(
+                    cmd,
+                    0,
+                    stdout="ActiveState=active\nLoadState=loaded\nUnitFileState=enabled\n",
+                )
             return fake_completed(cmd, 0)
 
         rc_en = cli.main(
@@ -308,6 +311,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         self.assertTrue(cli.load_config(self.paths)["timer_enabled"])
         self.assertTrue(self.paths.timer_unit_path.is_file())
 
+        recorded.clear()
         out_tstatus = io.StringIO()
         rc_ts = cli.main(
             ["timer", "status"],
@@ -318,6 +322,17 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
             is_tty=False,
         )
         self.assertEqual(rc_ts, 0)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(
+            recorded[0],
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "--property=LoadState,UnitFileState,ActiveState",
+                "antigravity-update.timer",
+            ],
+        )
         self.assertIn("Unit files: installed", out_tstatus.getvalue())
         self.assertIn("Enabled: enabled", out_tstatus.getvalue())
         self.assertIn("Active: active", out_tstatus.getvalue())
@@ -574,6 +589,89 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         self.assertEqual(recorded, [])
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
+    def test_install_timer_is_idempotent_and_timer_status_parses_show_states(self) -> None:
+        recorded: list[list[str]] = []
+        show_stdout = "ActiveState=active\nUnitFileState=enabled\nLoadState=loaded\n"
+
+        def fake_run(cmd, **_kwargs):
+            recorded.append(list(cmd))
+            if "show" in cmd:
+                return fake_completed(cmd, 0, stdout=show_stdout)
+            return fake_completed(cmd, 0)
+
+        # 1. First install writes both unit files and runs daemon-reload + enable --now
+        self.assertTrue(cli.install_timer(self.paths, run_cmd=fake_run, out=io.StringIO()))
+        self.assertEqual(
+            recorded,
+            [
+                ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", "--now", "antigravity-update.timer"],
+            ],
+        )
+
+        # 2. Second install with identical units and already enabled+active skips writes, daemon-reload, and enable
+        recorded.clear()
+        with mock.patch.object(cli, "atomic_write_bytes", side_effect=AssertionError("must not rewrite")):
+            self.assertTrue(cli.install_timer(self.paths, run_cmd=fake_run, out=io.StringIO()))
+        self.assertEqual(len(recorded), 1)
+        self.assertIn("show", recorded[0])
+
+        # 3. Identical units while timer is inactive/disabled skips writes & daemon-reload, runs only enable --now
+        recorded.clear()
+        show_stdout = "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n"
+        with mock.patch.object(cli, "atomic_write_bytes", side_effect=AssertionError("must not rewrite")):
+            self.assertTrue(cli.install_timer(self.paths, run_cmd=fake_run, out=io.StringIO()))
+        self.assertEqual(
+            recorded,
+            [
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    "--property=LoadState,UnitFileState,ActiveState",
+                    "antigravity-update.timer",
+                ],
+                ["systemctl", "--user", "enable", "--now", "antigravity-update.timer"],
+            ],
+        )
+
+        # 4. Changed timer unit rewrites ONLY the changed unit and runs daemon-reload + enable --now
+        self.paths.timer_unit_path.write_text("[Timer]\nOnUnitActiveSec=12h\n", encoding="utf-8")
+        written_paths: list[Path] = []
+        real_write = cli.atomic_write_bytes
+
+        def spy_write(dest: Path, data: bytes, mode: int = 0o644) -> None:
+            written_paths.append(dest)
+            real_write(dest, data, mode=mode)
+
+        recorded.clear()
+        with mock.patch.object(cli, "atomic_write_bytes", side_effect=spy_write):
+            self.assertTrue(cli.install_timer(self.paths, run_cmd=fake_run, out=io.StringIO()))
+        self.assertEqual(written_paths, [self.paths.timer_unit_path])
+        self.assertEqual(
+            recorded,
+            [
+                ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", "--now", "antigravity-update.timer"],
+            ],
+        )
+
+        # 5. timer_status maps LoadState=not-found and empty UnitFileState cleanly
+        for raw_out, exp_enabled, exp_active in (
+            ("LoadState=not-found\nActiveState=inactive\nUnitFileState=\n", "not-found", "inactive"),
+            ("ActiveState=inactive\nLoadState=loaded\nUnitFileState=\n", "disabled", "inactive"),
+        ):
+            with self.subTest(exp_enabled=exp_enabled):
+                out_ts = io.StringIO()
+                rc = cli.timer_status(
+                    self.paths,
+                    run_cmd=lambda cmd, _o=raw_out, **_kw: fake_completed(cmd, 0, stdout=_o),
+                    out=out_ts,
+                )
+                self.assertEqual(rc, 0)
+                self.assertIn(f"Enabled: {exp_enabled}", out_ts.getvalue())
+                self.assertIn(f"Active: {exp_active}", out_ts.getvalue())
+
 
 class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
     def test_nm_online_offline_exits_zero_without_http(self) -> None:
@@ -823,7 +921,7 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
 
         fake_which = lambda name: f"/usr/bin/{name}" if name in {"notify-send", "systemd-run", "systemctl"} else None
 
-        # 1. First check dispatches transient unit and records state
+        # 1. First check dispatches transient sh unit directly (no upfront systemctl stop) and records state
         rc1 = cli.main(
             ["background-check"],
             paths=self.paths,
@@ -836,18 +934,23 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             is_tty=False,
         )
         self.assertEqual(rc1, 0)
-        self.assertEqual(len(recorded), 2)
-        self.assertEqual(recorded[0], ["systemctl", "--user", "stop", "antigravity-notify.service"])
-        self.assertEqual(recorded[1][:5], [
-            "systemd-run",
-            "--user",
-            "--unit=antigravity-notify",
-            "--collect",
-            "--property=RuntimeMaxSec=300",
-        ])
-        self.assertIn("notify-wait", recorded[1])
-        self.assertIn("--mode", recorded[1])
-        self.assertEqual(recorded[1][recorded[1].index("--mode") + 1], "app")
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(
+            recorded[0][:9],
+            [
+                "systemd-run",
+                "--user",
+                "--unit=antigravity-notify",
+                "--collect",
+                "--property=RuntimeMaxSec=300",
+                "--",
+                "sh",
+                "-c",
+                cli._NOTIFY_WAIT_SH,
+            ],
+        )
+        self.assertEqual(recorded[0][9:12], ["_", str(self.paths.cli_bin_path), "app"])
+        self.assertEqual(recorded[0][-1], str(cli.NOTIFY_TIMEOUT_SECONDS))
         self.assertEqual(cli.load_state(self.paths)["last_notified"], {"app": "2.36.0"})
 
         # 2. Second check for same version skips notification
@@ -881,7 +984,7 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             is_tty=False,
         )
         self.assertEqual(rc3, 0)
-        self.assertEqual(len(recorded), 2)
+        self.assertEqual(len(recorded), 1)
         self.assertEqual(cli.load_state(self.paths)["last_notified"], {"app": "2.37.0"})
 
         # 4. Updating clears last_notified for that variant
@@ -930,7 +1033,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         )
         self.assertEqual(rc, 0)
         systemd_cmd = recorded[-1]
-        self.assertEqual(systemd_cmd[systemd_cmd.index("--mode") + 1], "all")
+        self.assertEqual(systemd_cmd[0], "systemd-run")
+        self.assertEqual(systemd_cmd[9:12], ["_", str(self.paths.cli_bin_path), "all"])
         self.assertEqual(
             cli.load_state(self.paths)["last_notified"],
             {"app": "2.36.0", "ide": "2.9.0"},
@@ -1018,6 +1122,153 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         self.assertEqual(recorded, [])
         self.assertFalse(self.paths.notify_state_path.exists())
 
+    def test_dispatch_notification_retries_with_stop_only_on_conflict_and_works_without_which_sh(
+        self,
+    ) -> None:
+        recorded: list[list[str]] = []
+        sr_attempts = 0
+
+        def conflict_once_run(cmd, **_kwargs):
+            nonlocal sr_attempts
+            recorded.append(list(cmd))
+            if cmd[0] == "systemd-run":
+                sr_attempts += 1
+                return fake_completed(cmd, 1 if sr_attempts == 1 else 0, stderr="unit exists")
+            return fake_completed(cmd, 0)
+
+        fake_which_all = lambda name: (
+            f"/usr/bin/{name}" if name in {"notify-send", "systemd-run", "systemctl"} else None
+        )
+        ok = cli.dispatch_update_notification(
+            {"app": "2.36.0"},
+            self.paths,
+            run_cmd=conflict_once_run,
+            which=fake_which_all,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(recorded), 3)
+        self.assertEqual(recorded[0][0], "systemd-run")
+        self.assertEqual(recorded[1], ["systemctl", "--user", "stop", "antigravity-notify.service"])
+        self.assertEqual(recorded[2][0], "systemd-run")
+
+        # Works when which() only returns notify-send and systemd-run (not sh)
+        recorded_min: list[list[str]] = []
+        ok_min = cli.dispatch_update_notification(
+            {"ide": "2.9.0"},
+            self.paths,
+            run_cmd=lambda cmd, **_kw: recorded_min.append(list(cmd)) or fake_completed(cmd, 0),
+            which=lambda name: f"/usr/bin/{name}" if name in {"notify-send", "systemd-run"} else None,
+        )
+        self.assertTrue(ok_min)
+        self.assertEqual(len(recorded_min), 1)
+        self.assertEqual(recorded_min[0][0], "systemd-run")
+
+        # Fallback notify-send includes '--' before summary & body
+        recorded_fb: list[list[str]] = []
+        ok_fb = cli.dispatch_update_notification(
+            {"app": "2.36.0"},
+            self.paths,
+            run_cmd=lambda cmd, **_kw: recorded_fb.append(list(cmd)) or fake_completed(cmd, 0),
+            which=lambda name: "/usr/bin/notify-send" if name == "notify-send" else None,
+        )
+        self.assertTrue(ok_fb)
+        self.assertEqual(recorded_fb[0][-3], "--")
+
+    def test_notify_wait_sh_behavioral_click_dismiss_and_shell_injection_safety(self) -> None:
+        mock_bin = self.root / "notify-bin"
+        mock_bin.mkdir()
+        notify_log = self.root / "notify-args.txt"
+        cli_log = self.root / "cli-args.txt"
+
+        # Mock notify-send prints MOCK_NOTIFY_ACTION and logs exact NUL-separated argv
+        mock_notify = mock_bin / "notify-send"
+        mock_notify.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\0" "$@" > "$MOCK_NOTIFY_LOG"\n'
+            'if [ -n "${MOCK_NOTIFY_EXIT:-}" ]; then exit "$MOCK_NOTIFY_EXIT"; fi\n'
+            'printf "%s\\n" "${MOCK_NOTIFY_ACTION:-}"\n',
+            encoding="utf-8",
+        )
+        os.chmod(mock_notify, 0o755)
+
+        # Mock CLI in a directory containing spaces
+        spaced_dir = self.root / "my bin dir"
+        spaced_dir.mkdir()
+        mock_cli = spaced_dir / "antigravity-update"
+        mock_cli.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\0" "$@" > "$MOCK_CLI_LOG"\n',
+            encoding="utf-8",
+        )
+        os.chmod(mock_cli, 0o755)
+
+        pwn1 = self.root / "pwn1"
+        pwn2 = self.root / "pwn2"
+        pwn3 = self.root / "pwn3"
+        summary = f"--help $(touch {pwn1}) `touch {pwn2}` 'a' \"b\" $HOME"
+        body = f"-e ; touch {pwn3}"
+        env = {
+            "PATH": f"{mock_bin}:/usr/bin:/bin",
+            "MOCK_NOTIFY_LOG": str(notify_log),
+            "MOCK_CLI_LOG": str(cli_log),
+            "MOCK_NOTIFY_ACTION": "update",
+        }
+
+        # 1. Click with hostile metacharacters executes CLI safely without shell injection
+        res_click = subprocess.run(
+            ["sh", "-c", cli._NOTIFY_WAIT_SH, "_", str(mock_cli), "all", summary, body, "antigravity", "5"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_click.returncode, 0, res_click.stderr)
+        self.assertFalse(pwn1.exists())
+        self.assertFalse(pwn2.exists())
+        self.assertFalse(pwn3.exists())
+        notify_argv = [arg for arg in notify_log.read_text(encoding="utf-8").split("\0") if arg]
+        self.assertEqual(
+            notify_argv,
+            [
+                "-a",
+                "Antigravity Updater",
+                "-i",
+                "antigravity",
+                "-A",
+                "update=Update Now",
+                "--",
+                summary,
+                body,
+            ],
+        )
+        cli_argv = [arg for arg in cli_log.read_text(encoding="utf-8").split("\0") if arg]
+        self.assertEqual(cli_argv, ["launch-update", "--mode", "all"])
+
+        # 2. Dismiss (empty stdout) does not invoke CLI
+        cli_log.unlink()
+        res_dismiss = subprocess.run(
+            ["sh", "-c", cli._NOTIFY_WAIT_SH, "_", str(mock_cli), "app", "Title", "Body", "", "5"],
+            env={**env, "MOCK_NOTIFY_ACTION": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_dismiss.returncode, 0)
+        self.assertFalse(cli_log.exists())
+        notify_argv_no_icon = [arg for arg in notify_log.read_text(encoding="utf-8").split("\0") if arg]
+        self.assertNotIn("-i", notify_argv_no_icon)
+
+        # 3. Timeout / non-zero notify-send exits 0 cleanly without invoking CLI
+        res_fail = subprocess.run(
+            ["sh", "-c", cli._NOTIFY_WAIT_SH, "_", str(mock_cli), "app", "Title", "Body", "antigravity", "5"],
+            env={**env, "MOCK_NOTIFY_EXIT": "124"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_fail.returncode, 0)
+        self.assertFalse(cli_log.exists())
+
 
 class TestNotifyWaitTerminalAndDesktopAction(BaseDay2TestCase):
     def test_notify_wait_click_dismiss_and_timeout(self) -> None:
@@ -1095,6 +1346,62 @@ class TestNotifyWaitTerminalAndDesktopAction(BaseDay2TestCase):
         )
         self.assertEqual(rc_timeout, 0)
         self.assertEqual(spawned, [])
+
+    def test_notify_wait_rejects_non_positive_timeout_and_passes_double_dash(self) -> None:
+        recorded: list[list[str]] = []
+
+        for bad_timeout in (0, -5, True, False):
+            with self.subTest(timeout=bad_timeout):
+                with self.assertRaises(cli.UpdaterError):
+                    cli.cmd_notify_wait(
+                        "app",
+                        "Summary",
+                        "Body",
+                        "antigravity",
+                        self.paths,
+                        timeout=bad_timeout,
+                        run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
+                    )
+        self.assertEqual(recorded, [])
+
+        for bad_arg in ("0", "-10"):
+            err = io.StringIO()
+            rc = cli.main(
+                [
+                    "notify-wait",
+                    "--mode",
+                    "app",
+                    "--summary",
+                    "S",
+                    "--body",
+                    "B",
+                    "--icon",
+                    "antigravity",
+                    "--timeout",
+                    bad_arg,
+                ],
+                paths=self.paths,
+                env={},
+                is_tty=False,
+                run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
+                out=io.StringIO(),
+                err=err,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("--timeout", err.getvalue())
+        self.assertEqual(recorded, [])
+
+        # Summary starting with '--' is strictly separated by '--'
+        rc_dash = cli.cmd_notify_wait(
+            "app",
+            "--help",
+            "-e",
+            "antigravity",
+            self.paths,
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0, stdout=""),
+        )
+        self.assertEqual(rc_dash, 0)
+        self.assertEqual(recorded[0][-3:], ["--", "--help", "-e"])
 
     def test_launch_update_in_terminal_uses_transient_unit_and_falls_back_to_popen(self) -> None:
         recorded_runs: list[list[str]] = []
@@ -1241,6 +1548,35 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
         self.assertEqual(rc_off, 0)
         self.assertFalse(cli.load_config(self.paths)["auto_update"])
 
+    def test_config_strict_save_and_corrupt_load_warning(self) -> None:
+        for bad_cfg in (
+            {"auto_update": "false"},
+            {"timer_enabled": 1},
+            {"auto_update": None},
+        ):
+            with self.subTest(bad_cfg=bad_cfg):
+                with self.assertRaises(cli.UpdaterError):
+                    cli.save_config(self.paths, bad_cfg)
+                self.assertFalse(self.paths.config_path.exists())
+
+        self.paths.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for raw_text in ("{corrupt-json", "[1, 2, 3]", '{"auto_update": "true", "timer_enabled": 1}'):
+            with self.subTest(raw_text=raw_text):
+                self.paths.config_path.write_text(raw_text, encoding="utf-8")
+                err = io.StringIO()
+                out = io.StringIO()
+                rc = cli.main(
+                    ["config", "--show"],
+                    paths=self.paths,
+                    out=out,
+                    err=err,
+                    env={},
+                    is_tty=False,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out.getvalue()), {"timer_enabled": True, "auto_update": False})
+                self.assertIn("Warning:", err.getvalue())
+
     def test_auto_update_swaps_atomically_when_not_running(self) -> None:
         self._seed_installed("app", "2.35.0")
         cli.save_config(self.paths, {"timer_enabled": True, "auto_update": True})
@@ -1372,7 +1708,9 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
             body, headers = all_routes[url]
             return FakeResponse(body, headers)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
+        with mock.patch.object(cli, "_refresh_desktop_caches") as mock_refresh, mock.patch.object(
+            cli, "report_legacy_rpms"
+        ) as mock_report_rpms:
             rc_auto = cli.main(
                 ["background-check"],
                 paths=self.paths,
@@ -1393,6 +1731,9 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
         self.assertEqual(seen_auto.count(hub_dl), 1)
         self.assertEqual(seen_auto.count(ide_dl), 1)
         self.assertEqual(len(seen_auto), 5)
+        self.assertEqual(mock_refresh.call_count, 1)
+        mock_report_rpms.assert_called_once()
+        self.assertEqual(mock_report_rpms.call_args[0][0], ["app", "ide"])
 
 
 if __name__ == "__main__":
