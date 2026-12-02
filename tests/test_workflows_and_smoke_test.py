@@ -958,22 +958,32 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
 
 
 class TestUpstreamSmokeTestScript(unittest.TestCase):
-    def setUp(self) -> None:
-        self.hub_tarball = build_hub_tarball(nested_icon=True)
-        self.ide_tarball = build_ide_tarball()
-        self.ide_sha256 = hashlib.sha256(self.ide_tarball).hexdigest()
+    hub_tarball: bytes
+    ide_tarball: bytes
+    ide_sha256: str
+    hub_x64_url: str
+    hub_arm64_url: str
+    ide_x64_url: str
+    ide_arm64_url: str
 
-        self.hub_x64_url = (
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.hub_tarball = build_hub_tarball(nested_icon=True)
+        cls.ide_tarball = build_ide_tarball()
+        cls.ide_sha256 = hashlib.sha256(cls.ide_tarball).hexdigest()
+
+        cls.hub_x64_url = (
             f"{cli.HUB_DOWNLOAD_BASE}/2.40.0-1001/linux-x64/Antigravity.tar.gz"
         )
-        self.hub_arm64_url = (
+        cls.hub_arm64_url = (
             f"{cli.HUB_DOWNLOAD_BASE}/2.40.0-1001/linux-arm/Antigravity.tar.gz"
         )
-        self.ide_x64_url = (
+        cls.ide_x64_url = (
             "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/"
             "1.25.0-2002/linux-x64/Antigravity%20IDE.tar.gz"
         )
-        self.ide_arm64_url = (
+        cls.ide_arm64_url = (
             "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/"
             "1.25.0-2002/linux-arm/Antigravity%20IDE.tar.gz"
         )
@@ -996,7 +1006,9 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         omit_cl = omit_content_length_urls or set()
         hub_bytes = self.hub_tarball if hub_tarball is None else hub_tarball
         ide_bytes = self.ide_tarball if ide_tarball is None else ide_tarball
-        ide_sha = ide_sha_override or hashlib.sha256(ide_bytes).hexdigest()
+        ide_sha = ide_sha_override or (
+            self.ide_sha256 if ide_tarball is None else hashlib.sha256(ide_bytes).hexdigest()
+        )
         calls: list[tuple[str, str, str | None]] = []
         calls_lock = threading.Lock()
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import io
 import json
@@ -19,66 +18,54 @@ if __package__:
     from .support import (
         BaseUpdaterTestCase,
         FakeResponse,
-        build_hub_tarball,
-        build_ide_tarball,
         cli,
         fake_completed,
+        hub_routes,
+        ide_routes,
         make_router,
+        seed_installed_variant,
+        seed_running_pid,
     )
 else:
     from support import (
         BaseUpdaterTestCase,
         FakeResponse,
-        build_hub_tarball,
-        build_ide_tarball,
         cli,
         fake_completed,
+        hub_routes,
+        ide_routes,
         make_router,
+        seed_installed_variant,
+        seed_running_pid,
     )
 
 
 class BaseDay2TestCase(BaseUpdaterTestCase):
-    def _seed_installed(self, key: str, version: str = "2.35.0") -> None:
-        variant = cli.VARIANTS[key]
-        ver_dir = self.paths.versions_dir(key) / version
-        ver_dir.mkdir(parents=True, exist_ok=True)
-        (ver_dir / "version.txt").write_text(f"{version}\n", encoding="utf-8")
-        bin_file = ver_dir / variant.binary_name
-        bin_file.write_text("#!/bin/sh\n", encoding="utf-8")
-        os.chmod(bin_file, 0o755)
-        cli.atomic_symlink(Path("versions") / version, self.paths.current_link(key))
-        cli.atomic_symlink(
-            self.paths.current_link(key) / variant.binary_name,
-            self.paths.bin_link(key),
+    def _seed_installed(self, key: str, version: str = "2.35.0") -> Path:
+        return seed_installed_variant(self.paths, key, version, with_binary=True)
+
+    def _seed_running_pid(
+        self,
+        key: str,
+        pid: int = 4242,
+        *,
+        version: str | None = None,
+        deleted: bool = False,
+    ) -> Path:
+        return seed_running_pid(
+            self.proc_root,
+            self.paths,
+            key,
+            pid,
+            version=version,
+            deleted=deleted,
         )
 
-    def _seed_running_pid(self, key: str, pid: int = 4242) -> None:
-        pid_dir = self.proc_root / str(pid)
-        pid_dir.mkdir(parents=True, exist_ok=True)
-        exe_target = self.paths.current_link(key) / cli.VARIANTS[key].binary_name
-        os.symlink(str(exe_target), pid_dir / "exe")
-
-    def _hub_routes(self, version: str = "2.36.0", exec_id: str = "100"):
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": version, "execution_id": exec_id}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/{version}-{exec_id}/linux-x64/Antigravity.tar.gz"
-        return {
-            cli.HUB_RELEASES_URL: (rel_json, None),
-            dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-        }, dl_url
-
-    def _ide_routes(self, version: str = "2.9.0", exec_id: str = "200"):
-        tarball = build_ide_tarball()
-        sha = hashlib.sha256(tarball).hexdigest()
-        rel_json = json.dumps({"version": version, "execution_id": exec_id}).encode()
-        dl_url = f"https://storage.googleapis.com/antigravity-public/ide/{version}/linux-x64/Antigravity%20IDE.tar.gz"
-        api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        api_json = json.dumps({"sha256hash": sha, "url": dl_url}).encode()
-        return {
-            cli.IDE_RELEASES_URL: (rel_json, None),
-            api_url: (api_json, None),
-            dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-        }, dl_url
+    def _split_systemd_run(self, cmd: list[str]) -> tuple[list[str], list[str]]:
+        self.assertEqual(cmd[0], "systemd-run")
+        self.assertIn("--", cmd)
+        sep = cmd.index("--")
+        return cmd[1:sep], cmd[sep + 1 :]
 
 
 class TestSystemdTimerLifecycle(BaseDay2TestCase):
@@ -94,8 +81,8 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         self.assertIn("OnBootSec=10m", timer)
         self.assertIn("OnUnitActiveSec=6h", timer)
 
-    def test_install_enables_timer_by_default_and_respects_no_timer_dry_run_and_config(self) -> None:
-        routes, _ = self._hub_routes("2.36.0")
+    def test_install_dry_run_and_no_timer_skip_systemd_units(self) -> None:
+        routes, _ = hub_routes("2.36.0")
         urlopen, _ = make_router(routes)
         recorded: list[list[str]] = []
 
@@ -103,7 +90,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
             recorded.append(list(cmd))
             return fake_completed(cmd, 0)
 
-        # 1. --dry-run writes no units and invokes no systemctl
+        # --dry-run writes no units and invokes no systemctl
         out_dry = io.StringIO()
         rc_dry = cli.main(
             ["install", "--mode", "app", "--dry-run"],
@@ -122,55 +109,61 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         self.assertFalse(self.paths.timer_unit_path.exists())
         self.assertEqual(recorded, [])
 
-        # 2. --no-timer writes no units and invokes no systemctl
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_no_timer = cli.main(
-                ["install", "--mode", "app", "--no-timer"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-            )
+        # --no-timer writes no units and invokes no systemctl
+        rc_no_timer = cli.main(
+            ["install", "--mode", "app", "--no-timer"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+        )
         self.assertEqual(rc_no_timer, 0)
         self.assertFalse(self.paths.service_unit_path.exists())
         self.assertEqual(recorded, [])
 
-        # 3. config timer_enabled=False skips timer installation
+    def test_install_respects_config_timer_enabled_and_enables_by_default(self) -> None:
+        routes, _ = hub_routes("2.36.0")
+        urlopen, _ = make_router(routes)
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            recorded.append(list(cmd))
+            return fake_completed(cmd, 0)
+
+        # config timer_enabled=False skips timer installation
         cli.save_config(self.paths, {"timer_enabled": False, "auto_update": False})
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_cfg = cli.main(
-                ["install", "--mode", "app", "--force"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-            )
+        rc_cfg = cli.main(
+            ["install", "--mode", "app"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+        )
         self.assertEqual(rc_cfg, 0)
         self.assertFalse(self.paths.service_unit_path.exists())
         self.assertEqual(recorded, [])
 
-        # 4. Default (timer_enabled=True) installs units and calls daemon-reload + enable --now
+        # Default (timer_enabled=True) installs units and calls daemon-reload + enable --now
         cli.save_config(self.paths, {"timer_enabled": True, "auto_update": False})
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_default = cli.main(
-                ["install", "--mode", "app", "--force"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-            )
+        rc_default = cli.main(
+            ["install", "--mode", "app", "--force"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+        )
         self.assertEqual(rc_default, 0)
         self.assertTrue(self.paths.service_unit_path.is_file())
         self.assertTrue(self.paths.timer_unit_path.is_file())
@@ -219,15 +212,14 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         recorded.clear()
 
         # Removing only app keeps timer and state.json because ide remains
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_partial = cli.main(
-                ["uninstall", "--app", "--user"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-                env={},
-            )
+        rc_partial = cli.main(
+            ["uninstall", "--app", "--user"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            env={},
+        )
         self.assertEqual(rc_partial, 0)
         self.assertTrue(self.paths.timer_unit_path.is_file())
         self.assertTrue(self.paths.notify_state_path.is_file())
@@ -235,30 +227,28 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
 
         # Dry-run of removing the last variant prints planned teardown without mutating
         out_dry = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_dry = cli.main(
-                ["uninstall", "--ide", "--user", "--dry-run"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=fake_run,
-                out=out_dry,
-                env={},
-            )
+        rc_dry = cli.main(
+            ["uninstall", "--ide", "--user", "--dry-run"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=fake_run,
+            out=out_dry,
+            env={},
+        )
         self.assertEqual(rc_dry, 0)
         self.assertIn("[dry-run] Would disable and remove systemd user timer.", out_dry.getvalue())
         self.assertTrue(self.paths.timer_unit_path.is_file())
         self.assertEqual(recorded, [])
 
         # Removing the last variant disables/removes timer and cleans state.json
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_last = cli.main(
-                ["uninstall", "--ide", "--user"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-                env={},
-            )
+        rc_last = cli.main(
+            ["uninstall", "--ide", "--user"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            env={},
+        )
         self.assertEqual(rc_last, 0)
         self.assertFalse(self.paths.timer_unit_path.exists())
         self.assertFalse(self.paths.service_unit_path.exists())
@@ -274,15 +264,14 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
 
         # Subsequent uninstall when no timer files exist makes zero systemctl calls
         recorded.clear()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_empty = cli.main(
-                ["uninstall", "--both", "--user"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-                env={},
-            )
+        rc_empty = cli.main(
+            ["uninstall", "--both", "--user"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            env={},
+        )
         self.assertEqual(rc_empty, 0)
         self.assertEqual(recorded, [])
 
@@ -355,49 +344,41 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         self.assertFalse(cli.load_config(self.paths)["timer_enabled"])
         self.assertFalse(self.paths.timer_unit_path.exists())
 
-    def test_timer_and_config_mutations_require_lock_while_read_only_skips_lock(self) -> None:
-        def fake_run(cmd, **_kwargs):
-            return fake_completed(cmd, 0, stdout="inactive\n")
+    def test_read_only_timer_and_config_never_create_or_block_on_lock(self) -> None:
+        fake_run = lambda cmd, **_kwargs: fake_completed(cmd, 0, stdout="inactive\n")
 
-        # Read-only commands never create update.lock or state_dir
-        self.assertEqual(
-            cli.main(
-                ["timer", "status"],
-                paths=self.paths,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-                err=io.StringIO(),
-                env={},
-                is_tty=False,
-            ),
-            0,
-        )
-        self.assertEqual(
-            cli.main(
-                ["config", "--show"],
-                paths=self.paths,
-                out=io.StringIO(),
-                err=io.StringIO(),
-                env={},
-                is_tty=False,
-            ),
-            0,
-        )
-        self.assertEqual(
-            cli.main(
-                ["config"],
-                paths=self.paths,
-                out=io.StringIO(),
-                err=io.StringIO(),
-                env={},
-                is_tty=False,
-            ),
-            0,
-        )
+        for argv in (["timer", "status"], ["config", "--show"], ["config"]):
+            with self.subTest(argv=argv):
+                rc = cli.main(
+                    argv,
+                    paths=self.paths,
+                    run_cmd=fake_run,
+                    out=io.StringIO(),
+                    err=io.StringIO(),
+                    env={},
+                    is_tty=False,
+                )
+                self.assertEqual(rc, 0)
         self.assertFalse(self.paths.lock_path.exists())
         self.assertFalse(self.paths.state_dir.exists())
 
-        # Mutating commands fail with LockError while FileLock is held; read-only still succeeds
+        with cli.FileLock(self.paths.lock_path):
+            for argv in (["timer", "status"], ["config", "--show"]):
+                with self.subTest(locked_argv=argv):
+                    rc = cli.main(
+                        argv,
+                        paths=self.paths,
+                        run_cmd=fake_run,
+                        out=io.StringIO(),
+                        err=io.StringIO(),
+                        env={},
+                        is_tty=False,
+                    )
+                    self.assertEqual(rc, 0)
+
+    def test_mutating_timer_and_config_fail_when_lock_held(self) -> None:
+        fake_run = lambda cmd, **_kwargs: fake_completed(cmd, 0, stdout="inactive\n")
+
         with cli.FileLock(self.paths.lock_path):
             with self.assertRaises(cli.LockError):
                 cli.cmd_timer("enable", self.paths, run_cmd=fake_run, out=io.StringIO())
@@ -406,61 +387,24 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
             with self.assertRaises(cli.LockError):
                 cli.cmd_config(self.paths, auto_update="on", out=io.StringIO())
 
-            err_timer = io.StringIO()
-            self.assertEqual(
-                cli.main(
-                    ["timer", "enable"],
-                    paths=self.paths,
-                    run_cmd=fake_run,
-                    out=io.StringIO(),
-                    err=err_timer,
-                    env={},
-                    is_tty=False,
-                ),
-                1,
-            )
-            self.assertIn("holds", err_timer.getvalue())
+            for argv in (["timer", "enable"], ["config", "--auto-update", "on"]):
+                with self.subTest(argv=argv):
+                    err = io.StringIO()
+                    rc = cli.main(
+                        argv,
+                        paths=self.paths,
+                        run_cmd=fake_run,
+                        out=io.StringIO(),
+                        err=err,
+                        env={},
+                        is_tty=False,
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("holds", err.getvalue())
 
-            err_cfg = io.StringIO()
-            self.assertEqual(
-                cli.main(
-                    ["config", "--auto-update", "on"],
-                    paths=self.paths,
-                    out=io.StringIO(),
-                    err=err_cfg,
-                    env={},
-                    is_tty=False,
-                ),
-                1,
-            )
-            self.assertIn("holds", err_cfg.getvalue())
-
-            self.assertEqual(
-                cli.main(
-                    ["timer", "status"],
-                    paths=self.paths,
-                    run_cmd=fake_run,
-                    out=io.StringIO(),
-                    err=io.StringIO(),
-                    env={},
-                    is_tty=False,
-                ),
-                0,
-            )
-            self.assertEqual(
-                cli.main(
-                    ["config", "--show"],
-                    paths=self.paths,
-                    out=io.StringIO(),
-                    err=io.StringIO(),
-                    env={},
-                    is_tty=False,
-                ),
-                0,
-            )
-
-        # main("install") invokes install_timer strictly inside FileLock
-        routes, _ = self._hub_routes("2.36.0")
+    def test_install_invokes_install_timer_inside_file_lock(self) -> None:
+        fake_run = lambda cmd, **_kwargs: fake_completed(cmd, 0, stdout="inactive\n")
+        routes, _ = hub_routes("2.36.0")
         urlopen, _ = make_router(routes)
         lock_held_during_install_timer: list[bool] = []
         real_install_timer = cli.install_timer
@@ -473,9 +417,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
                 lock_held_during_install_timer.append(True)
             return real_install_timer(paths, **kwargs)
 
-        with mock.patch.object(cli, "install_timer", side_effect=spy_install_timer), mock.patch.object(
-            cli, "_refresh_desktop_caches"
-        ):
+        with mock.patch.object(cli, "install_timer", side_effect=spy_install_timer):
             rc = cli.main(
                 ["install", "--mode", "app"],
                 paths=self.paths,
@@ -491,9 +433,10 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(lock_held_during_install_timer, [True])
 
-    def test_cancelled_or_deferred_install_does_not_create_timer_units(self) -> None:
+    def test_pre_download_cancelled_or_deferred_install_skips_timer(self) -> None:
         self._seed_installed("app", "2.35.0")
-        routes, _ = self._hub_routes("2.36.0")
+        self._seed_running_pid("app", pid=5555)
+        routes, _ = hub_routes("2.36.0")
         urlopen, _ = make_router(routes)
         recorded: list[list[str]] = []
 
@@ -501,68 +444,44 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
             recorded.append(list(cmd))
             return fake_completed(cmd, 0)
 
-        self._seed_running_pid("app", pid=5555)
-
-        # 1. Interactive decline ("n") does not create timer units
-        out_no = io.StringIO()
-        rc_no = cli.main(
-            ["install", "--mode", "app"],
-            paths=self.paths,
-            machine="x86_64",
-            urlopen=urlopen,
-            disk_usage=self.ok_disk,
-            env={},
-            is_tty=True,
-            input_fn=lambda _p: "n",
-            run_cmd=fake_run,
-            out=out_no,
-            err=io.StringIO(),
+        cases = (
+            ("interactive_decline", ["install", "--mode", "app"], True, lambda _p: "n", "Update cancelled."),
+            ("defer_flag_tty", ["install", "--mode", "app", "--defer-if-running"], True, input, None),
+            ("non_tty_defer", ["install", "--mode", "app"], False, input, None),
         )
-        self.assertEqual(rc_no, 0)
-        self.assertIn("Update cancelled.", out_no.getvalue())
-        self.assertFalse(self.paths.service_unit_path.exists())
-        self.assertFalse(self.paths.timer_unit_path.exists())
-        self.assertEqual(recorded, [])
+        for label, argv, is_tty, input_fn, expected_text in cases:
+            with self.subTest(case=label):
+                out = io.StringIO()
+                rc = cli.main(
+                    argv,
+                    paths=self.paths,
+                    machine="x86_64",
+                    urlopen=urlopen,
+                    disk_usage=self.ok_disk,
+                    env={},
+                    is_tty=is_tty,
+                    input_fn=input_fn,
+                    run_cmd=fake_run,
+                    out=out,
+                    err=io.StringIO(),
+                )
+                self.assertEqual(rc, 0)
+                if expected_text is not None:
+                    self.assertIn(expected_text, out.getvalue())
+                self.assertFalse(self.paths.service_unit_path.exists())
+                self.assertFalse(self.paths.timer_unit_path.exists())
+                self.assertEqual(recorded, [])
 
-        # 2. --defer-if-running on TTY does not create timer units
-        rc_defer = cli.main(
-            ["install", "--mode", "app", "--defer-if-running"],
-            paths=self.paths,
-            machine="x86_64",
-            urlopen=urlopen,
-            disk_usage=self.ok_disk,
-            env={},
-            is_tty=True,
-            run_cmd=fake_run,
-            out=io.StringIO(),
-            err=io.StringIO(),
-        )
-        self.assertEqual(rc_defer, 0)
-        self.assertFalse(self.paths.service_unit_path.exists())
-        self.assertFalse(self.paths.timer_unit_path.exists())
-        self.assertEqual(recorded, [])
+    def test_pre_swap_toctou_deferred_install_skips_timer(self) -> None:
+        self._seed_installed("app", "2.35.0")
+        routes, _ = hub_routes("2.36.0")
+        urlopen, _ = make_router(routes)
+        recorded: list[list[str]] = []
 
-        # 3. Non-TTY pre-download defer does not create timer units
-        rc_non_tty = cli.main(
-            ["install", "--mode", "app"],
-            paths=self.paths,
-            machine="x86_64",
-            urlopen=urlopen,
-            disk_usage=self.ok_disk,
-            env={},
-            is_tty=False,
-            run_cmd=fake_run,
-            out=io.StringIO(),
-            err=io.StringIO(),
-        )
-        self.assertEqual(rc_non_tty, 0)
-        self.assertFalse(self.paths.service_unit_path.exists())
-        self.assertFalse(self.paths.timer_unit_path.exists())
-        self.assertEqual(recorded, [])
+        def fake_run(cmd, **_kwargs):
+            recorded.append(list(cmd))
+            return fake_completed(cmd, 0)
 
-        # 4. Non-TTY pre-swap TOCTOU defer (without --defer-if-running) does not create timer units
-        (self.proc_root / "5555" / "exe").unlink()
-        (self.proc_root / "5555").rmdir()
         real_extract_icon = cli.extract_icon
 
         def spawn_before_swap(variant_key: str, bundle_dir: Path) -> bytes:
@@ -704,7 +623,7 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
     def test_nm_online_online_proceeds_to_upstream(self) -> None:
         self._seed_installed("app", "2.36.0")
         self.nm_online.write_text("#!/bin/sh\n", encoding="utf-8")
-        routes, _ = self._hub_routes("2.36.0")
+        routes, _ = hub_routes("2.36.0")
         urlopen, seen = make_router(routes)
 
         def online_run(cmd, **_kwargs):
@@ -805,26 +724,25 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
         # 2. Only ide uninstalled during nm-online -> updates app only and never queries or reinstalls ide
         self._seed_installed("app", "2.35.0")
         self._seed_installed("ide", "2.8.0")
-        hub_routes, hub_dl = self._hub_routes("2.36.0")
-        urlopen_hub, seen_hub = make_router(hub_routes)
+        app_routes, hub_dl = hub_routes("2.36.0")
+        urlopen_hub, seen_hub = make_router(app_routes)
 
         def uninstall_ide_during_nm_online(cmd, **_kwargs):
             if cmd[0] == str(self.nm_online):
                 cli._remove_path(self.paths.variant_root("ide"))
             return fake_completed(cmd, 0)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_partial = cli.main(
-                ["background-check"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen_hub,
-                disk_usage=self.ok_disk,
-                run_cmd=uninstall_ide_during_nm_online,
-                out=io.StringIO(),
-                env={},
-                is_tty=False,
-            )
+        rc_partial = cli.main(
+            ["background-check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_hub,
+            disk_usage=self.ok_disk,
+            run_cmd=uninstall_ide_during_nm_online,
+            out=io.StringIO(),
+            env={},
+            is_tty=False,
+        )
         self.assertEqual(rc_partial, 0)
         self.assertEqual(seen_hub, [cli.HUB_RELEASES_URL, hub_dl])
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
@@ -853,7 +771,7 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
                 self.assertIn("Background check skipped app:", out.getvalue())
 
         # save_state raising OSError after notification dispatch exits 0 cleanly without traceback
-        routes_36, _ = self._hub_routes("2.36.0")
+        routes_36, _ = hub_routes("2.36.0")
         urlopen_36, _ = make_router(routes_36)
         out_save_err = io.StringIO()
         err_save_err = io.StringIO()
@@ -877,9 +795,9 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
     def test_background_check_skips_downgrade_and_custom_builds(self) -> None:
         self._seed_installed("app", "2.37.0")  # newer than upstream 2.36.0
         self._seed_installed("ide", "custom")  # custom build
-        hub_routes, hub_dl = self._hub_routes("2.36.0")
-        ide_routes, ide_dl = self._ide_routes("2.9.0")
-        urlopen, seen = make_router({**hub_routes, **ide_routes})
+        app_routes, hub_dl = hub_routes("2.36.0")
+        ide_r, ide_dl = ide_routes("2.9.0")
+        urlopen, seen = make_router({**app_routes, **ide_r})
 
         for auto_update in (False, True):
             with self.subTest(auto_update=auto_update):
@@ -910,7 +828,7 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
 class TestNotificationDedupAndDispatch(BaseDay2TestCase):
     def test_dedup_re_notify_on_newer_version_and_clear_on_update(self) -> None:
         self._seed_installed("app", "2.35.0")
-        routes_36, _ = self._hub_routes("2.36.0")
+        routes_36, _ = hub_routes("2.36.0")
         urlopen_36, _ = make_router(routes_36)
 
         recorded: list[list[str]] = []
@@ -935,22 +853,16 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         )
         self.assertEqual(rc1, 0)
         self.assertEqual(len(recorded), 1)
+        flags, payload = self._split_systemd_run(recorded[0])
+        self.assertIn("--user", flags)
+        self.assertIn("--collect", flags)
+        self.assertIn("--unit=antigravity-notify", flags)
+        self.assertIn(f"--property=RuntimeMaxSec={cli.NOTIFY_TIMEOUT_SECONDS}", flags)
         self.assertEqual(
-            recorded[0][:9],
-            [
-                "systemd-run",
-                "--user",
-                "--unit=antigravity-notify",
-                "--collect",
-                "--property=RuntimeMaxSec=300",
-                "--",
-                "sh",
-                "-c",
-                cli._NOTIFY_WAIT_SH,
-            ],
+            payload[:6],
+            ["sh", "-c", cli._NOTIFY_WAIT_SH, "_", str(self.paths.cli_bin_path), "app"],
         )
-        self.assertEqual(recorded[0][9:12], ["_", str(self.paths.cli_bin_path), "app"])
-        self.assertEqual(recorded[0][-1], str(cli.NOTIFY_TIMEOUT_SECONDS))
+        self.assertEqual(payload[-1], str(cli.NOTIFY_TIMEOUT_SECONDS))
         self.assertEqual(cli.load_state(self.paths)["last_notified"], {"app": "2.36.0"})
 
         # 2. Second check for same version skips notification
@@ -970,7 +882,7 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         self.assertEqual(recorded, [])
 
         # 3. Newer version re-notifies and updates state.json
-        routes_37, _ = self._hub_routes("2.37.0")
+        routes_37, _ = hub_routes("2.37.0")
         urlopen_37, _ = make_router(routes_37)
         rc3 = cli.main(
             ["background-check"],
@@ -988,68 +900,78 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         self.assertEqual(cli.load_state(self.paths)["last_notified"], {"app": "2.37.0"})
 
         # 4. Updating clears last_notified for that variant
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen_37,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-            )
+        cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen_37,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+        )
         self.assertNotIn("app", cli.load_state(self.paths)["last_notified"])
 
-    def test_combined_notification_fallback_missing_notify_send_and_corrupt_state(self) -> None:
+    def test_combined_notification_recovers_corrupt_state_and_passes_mode_all(self) -> None:
         self._seed_installed("app", "2.35.0")
         self._seed_installed("ide", "2.8.0")
-        hub_routes, _ = self._hub_routes("2.36.0")
-        ide_routes, _ = self._ide_routes("2.9.0")
-        urlopen, _ = make_router({**hub_routes, **ide_routes})
+        app_routes, _ = hub_routes("2.36.0")
+        ide_r, _ = ide_routes("2.9.0")
+        urlopen, _ = make_router({**app_routes, **ide_r})
 
         # Corrupt state.json recovers cleanly
         self.paths.notify_state_path.parent.mkdir(parents=True, exist_ok=True)
         self.paths.notify_state_path.write_text("{corrupt-json", encoding="utf-8")
 
-        # Combined update passes --mode all
         recorded: list[list[str]] = []
-
-        def fake_run(cmd, **_kwargs):
-            recorded.append(list(cmd))
-            return fake_completed(cmd, 0)
-
-        fake_which_all = lambda name: f"/usr/bin/{name}" if name in {"notify-send", "systemd-run", "systemctl"} else None
+        fake_which_all = lambda name: (
+            f"/usr/bin/{name}" if name in {"notify-send", "systemd-run", "systemctl"} else None
+        )
         rc = cli.main(
             ["background-check"],
             paths=self.paths,
             machine="x86_64",
             urlopen=urlopen,
-            run_cmd=fake_run,
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             which=fake_which_all,
             out=io.StringIO(),
             env={},
             is_tty=False,
         )
         self.assertEqual(rc, 0)
-        systemd_cmd = recorded[-1]
-        self.assertEqual(systemd_cmd[0], "systemd-run")
-        self.assertEqual(systemd_cmd[9:12], ["_", str(self.paths.cli_bin_path), "all"])
+        flags, payload = self._split_systemd_run(recorded[-1])
+        self.assertIn("--user", flags)
+        self.assertIn("--collect", flags)
+        self.assertIn("--unit=antigravity-notify", flags)
+        self.assertEqual(
+            payload[:6],
+            ["sh", "-c", cli._NOTIFY_WAIT_SH, "_", str(self.paths.cli_bin_path), "all"],
+        )
         self.assertEqual(
             cli.load_state(self.paths)["last_notified"],
             {"app": "2.36.0", "ide": "2.9.0"},
         )
 
-        # Fallback when systemd-run is missing uses non-blocking notify-send without --action/--wait
-        self.paths.notify_state_path.unlink()
-        recorded.clear()
+    def test_notification_fallback_when_systemd_run_missing_or_failing(self) -> None:
+        self._seed_installed("app", "2.35.0")
+        self._seed_installed("ide", "2.8.0")
+        app_routes, _ = hub_routes("2.36.0")
+        ide_r, _ = ide_routes("2.9.0")
+        urlopen, _ = make_router({**app_routes, **ide_r})
+
         fake_which_no_sr = lambda name: "/usr/bin/notify-send" if name == "notify-send" else None
+        fake_which_all = lambda name: (
+            f"/usr/bin/{name}" if name in {"notify-send", "systemd-run", "systemctl"} else None
+        )
+
+        # Fallback when systemd-run is missing uses non-blocking notify-send without --action/--wait
+        recorded: list[list[str]] = []
         rc_fb = cli.main(
             ["background-check"],
             paths=self.paths,
             machine="x86_64",
             urlopen=urlopen,
-            run_cmd=fake_run,
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             which=fake_which_no_sr,
             out=io.StringIO(),
             env={},
@@ -1096,7 +1018,7 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         ok_single = cli.dispatch_update_notification(
             {"app": "2.36.0"},
             self.paths,
-            run_cmd=fake_run,
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             which=fake_which_no_sr,
         )
         self.assertTrue(ok_single)
@@ -1104,15 +1026,20 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         self.assertNotIn("Click 'Update Now'", recorded[0][-1])
         self.assertIn("antigravity-update update --mode app", recorded[0][-1])
 
-        # Missing notify-send degrades gracefully and does NOT mark notified
-        self.paths.notify_state_path.unlink()
-        recorded.clear()
+    def test_missing_notify_send_degrades_gracefully_without_marking_state(self) -> None:
+        self._seed_installed("app", "2.35.0")
+        self._seed_installed("ide", "2.8.0")
+        app_routes, _ = hub_routes("2.36.0")
+        ide_r, _ = ide_routes("2.9.0")
+        urlopen, _ = make_router({**app_routes, **ide_r})
+
+        recorded: list[list[str]] = []
         rc_none = cli.main(
             ["background-check"],
             paths=self.paths,
             machine="x86_64",
             urlopen=urlopen,
-            run_cmd=fake_run,
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             which=lambda _name: None,
             out=io.StringIO(),
             env={},
@@ -1433,10 +1360,10 @@ class TestNotifyWaitTerminalAndDesktopAction(BaseDay2TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(spawned, [])
         self.assertEqual(len(recorded_runs), 2)
-        self.assertEqual(
-            recorded_runs[1][:6],
-            ["systemd-run", "--user", "--collect", "--", "/usr/bin/alacritty", "-e"],
-        )
+        flags, payload = self._split_systemd_run(recorded_runs[1])
+        self.assertIn("--user", flags)
+        self.assertIn("--collect", flags)
+        self.assertEqual(payload[:2], ["/usr/bin/alacritty", "-e"])
 
         # Fallback to popen when systemd-run fails with non-zero exit
         recorded_runs.clear()
@@ -1580,7 +1507,7 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
     def test_auto_update_swaps_atomically_when_not_running(self) -> None:
         self._seed_installed("app", "2.35.0")
         cli.save_config(self.paths, {"timer_enabled": True, "auto_update": True})
-        routes, _ = self._hub_routes("2.36.0")
+        routes, _ = hub_routes("2.36.0")
         urlopen, _ = make_router(routes)
 
         recorded_cmds: list[list[str]] = []
@@ -1589,18 +1516,17 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
             recorded_cmds.append(list(cmd))
             return fake_completed(cmd, 0)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.main(
-                ["background-check"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-            )
+        rc = cli.main(
+            ["background-check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+        )
         self.assertEqual(rc, 0)
         ver, _ = cli.get_installed_version("app", self.paths)
         self.assertEqual(ver, "2.36.0")
@@ -1610,7 +1536,7 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
         self._seed_installed("app", "2.35.0")
         self._seed_running_pid("app", pid=5555)
         cli.save_config(self.paths, {"timer_enabled": True, "auto_update": True})
-        routes, dl_url = self._hub_routes("2.36.0")
+        routes, dl_url = hub_routes("2.36.0")
         urlopen, seen = make_router(routes)
 
         rc = cli.main(
@@ -1630,7 +1556,7 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
 
     def test_toctou_guard_defers_if_process_starts_before_swap_and_cleans_staging(self) -> None:
         self._seed_installed("app", "2.35.0")
-        routes, _ = self._hub_routes("2.36.0")
+        routes, _ = hub_routes("2.36.0")
         urlopen, _ = make_router(routes)
 
         real_extract_icon = cli.extract_icon
@@ -1668,10 +1594,10 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
     ) -> None:
         self._seed_installed("app", "2.35.0")
         self._seed_installed("ide", "2.8.0")
-        hub_routes, hub_dl = self._hub_routes("2.36.0")
-        ide_routes, ide_dl = self._ide_routes("2.9.0")
+        app_routes, hub_dl = hub_routes("2.36.0")
+        ide_r, ide_dl = ide_routes("2.9.0")
         ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        all_routes = {**hub_routes, **ide_routes}
+        all_routes = {**app_routes, **ide_r}
 
         # 1. Notify mode (auto_update=False): only 2 metadata calls total, 0 calls to IDE_UPDATE_API_TMPL
         urlopen_notify, seen_notify = make_router(all_routes)
@@ -1708,9 +1634,9 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
             body, headers = all_routes[url]
             return FakeResponse(body, headers)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches") as mock_refresh, mock.patch.object(
-            cli, "report_legacy_rpms"
-        ) as mock_report_rpms:
+        assert self.mock_refresh_desktop_caches is not None
+        self.mock_refresh_desktop_caches.reset_mock()
+        with mock.patch.object(cli, "report_legacy_rpms") as mock_report_rpms:
             rc_auto = cli.main(
                 ["background-check"],
                 paths=self.paths,
@@ -1731,7 +1657,7 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
         self.assertEqual(seen_auto.count(hub_dl), 1)
         self.assertEqual(seen_auto.count(ide_dl), 1)
         self.assertEqual(len(seen_auto), 5)
-        self.assertEqual(mock_refresh.call_count, 1)
+        self.assertEqual(self.mock_refresh_desktop_caches.call_count, 1)
         mock_report_rpms.assert_called_once()
         self.assertEqual(mock_report_rpms.call_args[0][0], ["app", "ide"])
 

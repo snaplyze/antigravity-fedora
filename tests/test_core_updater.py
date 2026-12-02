@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import email.message
 import fcntl
@@ -10,6 +11,7 @@ import http.client
 import io
 import json
 import os
+import re
 import signal
 import ssl
 import stat
@@ -31,7 +33,14 @@ if __package__:
         build_hub_tarball,
         build_ide_tarball,
         cli,
+        fake_completed,
+        get_cached_parser,
+        hub_routes,
+        ide_routes,
         make_router,
+        render_cli_help,
+        seed_installed_variant,
+        seed_running_pid,
     )
 else:
     from support import (
@@ -43,8 +52,74 @@ else:
         build_hub_tarball,
         build_ide_tarball,
         cli,
+        fake_completed,
+        get_cached_parser,
+        hub_routes,
+        ide_routes,
         make_router,
+        render_cli_help,
+        seed_installed_variant,
+        seed_running_pid,
     )
+
+
+def _parse_rendered_help_entries(help_text: str) -> list[tuple[str, str]]:
+    """Parse rendered argparse `--help` argument/option entries into (header, description)."""
+    entries: list[tuple[str, str]] = []
+    in_section = False
+    current_head: str | None = None
+    current_desc: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_head, current_desc
+        if current_head is not None:
+            entries.append((current_head, " ".join(current_desc).strip()))
+            current_head = None
+            current_desc = []
+
+    for line in help_text.splitlines():
+        if not line.strip():
+            flush()
+            continue
+        if not line.startswith(" "):
+            flush()
+            in_section = line.endswith(":") and not line.startswith("usage:")
+            continue
+        if not in_section:
+            continue
+        if line.startswith("  ") and not line.startswith("   "):
+            flush()
+            parts = re.split(r"\s{2,}", line[2:], maxsplit=1)
+            current_head = parts[0].strip()
+            if len(parts) == 2 and parts[1].strip():
+                current_desc.append(parts[1].strip())
+        elif current_head is not None:
+            current_desc.append(line.strip())
+    flush()
+    return entries
+
+
+class _CountingStreamResponse:
+    def __init__(
+        self,
+        chunks: list[bytes],
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self._chunks = list(chunks)
+        self.headers = {} if headers is None else dict(headers)
+        self.reads = 0
+
+    def read(self, _size: int = -1) -> bytes:
+        self.reads += 1
+        if not self._chunks:
+            return b""
+        return self._chunks.pop(0)
+
+    def __enter__(self) -> _CountingStreamResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
 
 
 class TestUpstreamResolution(BaseUpdaterTestCase):
@@ -125,20 +200,10 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
             cli.resolve_upstream("ide", machine="x86_64", urlopen=urlopen)
 
     def test_up_to_date_skips_download_unless_force(self) -> None:
-        ver_dir = self.paths.versions_dir("app") / "2.36.0"
-        ver_dir.mkdir(parents=True)
-        (ver_dir / "version.txt").write_text("2.36.0\n", encoding="utf-8")
-        cli.atomic_symlink(Path("versions") / "2.36.0", self.paths.current_link("app"))
+        seed_installed_variant(self.paths, "app", "2.36.0", with_binary=False)
 
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "99"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-99/linux-x64/Antigravity.tar.gz"
-        urlopen, seen = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes, dl_url = hub_routes("2.36.0", "99")
+        urlopen, seen = make_router(routes)
 
         out = io.StringIO()
         rc = cli.install_or_update_variant(
@@ -154,18 +219,17 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn(dl_url, seen)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_force = cli.install_or_update_variant(
-                "app",
-                self.paths,
-                force=True,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                out=out,
-                is_tty=False,
-            )
+        rc_force = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            force=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            out=out,
+            is_tty=False,
+        )
         self.assertEqual(rc_force, 0)
         self.assertIn(dl_url, seen)
 
@@ -310,9 +374,7 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         self.assertEqual(rel_query.version, "custom")
         self.assertEqual(rel_query.url, "https://example.com/Antigravity%20IDE.tar.gz?version=1.2.3")
 
-    def test_is_update_available_prevents_downgrade_custom_overwrite_and_skips_lazy_ide_api(
-        self,
-    ) -> None:
+    def test_is_update_available_comparisons(self) -> None:
         self.assertTrue(cli.is_update_available(None, "2.9.0"))
         self.assertTrue(cli.is_update_available("2.8.0", "2.9.0"))
         self.assertTrue(cli.is_update_available("2.9.0", "2.10.0"))
@@ -321,26 +383,13 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         self.assertFalse(cli.is_update_available("custom", "2.9.0"))
         self.assertFalse(cli.is_update_available("dev-snapshot", "2.9.0"))
 
-        # Seed IDE at 2.10.0 while upstream reports 2.9.0 -> no silent downgrade and no IDE API call
-        ver_dir = self.paths.versions_dir("ide") / "2.10.0"
-        ver_dir.mkdir(parents=True)
-        (ver_dir / "version.txt").write_text("2.10.0\n", encoding="utf-8")
-        cli.atomic_symlink(Path("versions") / "2.10.0", self.paths.current_link("ide"))
-
-        tarball = build_ide_tarball()
-        sha = hashlib.sha256(tarball).hexdigest()
-        dl_url = "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz"
+    def test_ide_downgrade_requires_force_and_skips_lazy_api(self) -> None:
+        seed_installed_variant(self.paths, "ide", "2.10.0", with_binary=False)
+        routes, dl_url = ide_routes("2.9.0", exec_id=None)
         api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        ide_rel = json.dumps({"version": "2.9.0"}).encode()
-        ide_api = json.dumps({"sha256hash": sha, "url": dl_url}).encode()
-        urlopen, seen = make_router(
-            {
-                cli.IDE_RELEASES_URL: (ide_rel, None),
-                api_url: (ide_api, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        urlopen, seen = make_router(routes)
 
+        # Installed 2.10.0 vs upstream 2.9.0 -> no silent downgrade and no IDE API call
         out_newer = io.StringIO()
         rc, completed = cli._install_or_update_variant(
             "ide",
@@ -359,24 +408,27 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
 
         # --force allows explicit downgrade and calls IDE_UPDATE_API_TMPL
         seen.clear()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_force, completed_force = cli._install_or_update_variant(
-                "ide",
-                self.paths,
-                force=True,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-            )
+        rc_force, completed_force = cli._install_or_update_variant(
+            "ide",
+            self.paths,
+            force=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+        )
         self.assertEqual((rc_force, completed_force), (0, True))
         self.assertEqual(seen, [cli.IDE_RELEASES_URL, api_url, dl_url])
         self.assertEqual(cli.get_installed_version("ide", self.paths)[0], "2.9.0")
 
+    def test_ide_up_to_date_and_custom_skip_lazy_api(self) -> None:
+        routes, _ = ide_routes("2.9.0", exec_id=None)
+
         # Up-to-date IDE (2.9.0 == 2.9.0) skips IDE_UPDATE_API_TMPL
-        seen.clear()
+        ver_dir = seed_installed_variant(self.paths, "ide", "2.9.0", with_binary=False)
+        urlopen, seen = make_router(routes)
         rc_same, completed_same = cli._install_or_update_variant(
             "ide",
             self.paths,
@@ -391,7 +443,7 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         self.assertEqual(seen, [cli.IDE_RELEASES_URL])
 
         # Custom build is never overwritten without --force
-        (self.paths.versions_dir("ide") / "2.9.0" / "version.txt").write_text("custom\n", encoding="utf-8")
+        (ver_dir / "version.txt").write_text("custom\n", encoding="utf-8")
         seen.clear()
         out_custom = io.StringIO()
         rc_custom, completed_custom = cli._install_or_update_variant(
@@ -408,12 +460,14 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         self.assertIn("--force", out_custom.getvalue())
         self.assertEqual(seen, [cli.IDE_RELEASES_URL])
 
+    def test_ide_deferred_running_skips_lazy_api_while_dry_run_validates_api(self) -> None:
+        seed_installed_variant(self.paths, "ide", "2.8.0", with_binary=True)
+        seed_running_pid(self.proc_root, self.paths, "ide", 7171, version="2.8.0")
+        routes, dl_url = ide_routes("2.9.0", exec_id=None)
+        api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        urlopen, seen = make_router(routes)
+
         # Deferred running-process IDE update skips IDE_UPDATE_API_TMPL
-        (self.paths.versions_dir("ide") / "2.9.0" / "version.txt").write_text("2.8.0\n", encoding="utf-8")
-        pdir = self.proc_root / "7171"
-        pdir.mkdir(parents=True, exist_ok=True)
-        os.symlink(str(self.paths.versions_dir("ide") / "2.9.0" / "antigravity"), pdir / "exe")
-        seen.clear()
         rc_defer, completed_defer = cli._install_or_update_variant(
             "ide",
             self.paths,
@@ -430,7 +484,6 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         self.assertNotIn(api_url, seen)
 
         # --dry-run on a planned IDE update STILL validates IDE_UPDATE_API_TMPL
-        (self.paths.versions_dir("ide") / "2.9.0" / "version.txt").write_text("2.8.0\n", encoding="utf-8")
         seen.clear()
         out_dry = io.StringIO()
         rc_dry, completed_dry = cli._install_or_update_variant(
@@ -525,27 +578,11 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
 
     def test_ide_sha256_valid_and_mismatch_preserves_current(self) -> None:
         # Pre-existing v1 install
-        v1 = self.paths.versions_dir("ide") / "2.8.0"
-        v1.mkdir(parents=True)
-        (v1 / "version.txt").write_text("2.8.0\n", encoding="utf-8")
-        cli.atomic_symlink(Path("versions") / "2.8.0", self.paths.current_link("ide"))
-
-        tarball = build_ide_tarball()
-        good_sha = hashlib.sha256(tarball).hexdigest()
-        bad_sha = "0" * 64
-        dl_url = "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz"
-        ide_rel = json.dumps({"version": "2.9.0", "execution_id": "2"}).encode()
-        api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        v1 = seed_installed_variant(self.paths, "ide", "2.8.0", with_binary=False)
 
         # Mismatch must fail and preserve current -> 2.8.0
-        bad_update = json.dumps({"sha256hash": bad_sha, "url": dl_url}).encode()
-        urlopen_bad, _ = make_router(
-            {
-                cli.IDE_RELEASES_URL: (ide_rel, None),
-                api_url: (bad_update, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        bad_routes, _ = ide_routes("2.9.0", "2", sha256="0" * 64)
+        urlopen_bad, _ = make_router(bad_routes)
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
                 "ide",
@@ -561,25 +598,18 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertEqual(list(self.paths.staging_dir("ide").iterdir()), [])
 
         # Valid SHA-256 succeeds
-        good_update = json.dumps({"sha256hash": good_sha, "url": dl_url}).encode()
-        urlopen_good, _ = make_router(
-            {
-                cli.IDE_RELEASES_URL: (ide_rel, None),
-                api_url: (good_update, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
+        good_routes, _ = ide_routes("2.9.0", "2")
+        urlopen_good, _ = make_router(good_routes)
+        rc = cli.install_or_update_variant(
+            "ide",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen_good,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
         )
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.install_or_update_variant(
-                "ide",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen_good,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-            )
         self.assertEqual(rc, 0)
         self.assertEqual(
             self.paths.current_link("ide").resolve(),
@@ -591,9 +621,8 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         with self.assertRaises(cli.UpdaterError):
             cli.resolve_custom_url("app", "http://example.com/Antigravity.tar.gz")
 
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "1"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-1/linux-x64/Antigravity.tar.gz"
-        urlopen, seen = make_router({cli.HUB_RELEASES_URL: (rel_json, None)})
+        routes, dl_url = hub_routes("2.36.0", "1", include_download=False)
+        urlopen, seen = make_router(routes)
         low_disk = lambda _p: DiskUsage(10**9, 9 * 10**8, 100 * 1024 * 1024)
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
@@ -609,15 +638,8 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertNotIn(dl_url, seen)
 
     def test_staging_uses_variant_staging_dir_not_tmp(self) -> None:
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "5"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-5/linux-x64/Antigravity.tar.gz"
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes, _ = hub_routes("2.36.0", "5")
+        urlopen, _ = make_router(routes)
         observed_dirs: list[Path] = []
         orig_extract = cli.extract_tarball
 
@@ -625,9 +647,7 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             observed_dirs.append(archive_path.parent)
             return orig_extract(archive_path, extract_dir)
 
-        with mock.patch.object(cli, "extract_tarball", side_effect=spy_extract), mock.patch.object(
-            cli, "_refresh_desktop_caches"
-        ):
+        with mock.patch.object(cli, "extract_tarball", side_effect=spy_extract):
             cli.install_or_update_variant(
                 "app",
                 self.paths,
@@ -650,15 +670,8 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         stale_file = staging_dir / "stage-orphan-file"
         stale_file.write_bytes(b"x")
 
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "11"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-11/linux-x64/Antigravity.tar.gz"
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes, _ = hub_routes("2.36.0", "11")
+        urlopen, _ = make_router(routes)
 
         saw_clean_before_disk_check = False
 
@@ -667,36 +680,23 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             saw_clean_before_disk_check = not stale_dir.exists() and not stale_file.exists()
             return self.ok_disk(path)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=spy_disk_usage,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-            )
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=spy_disk_usage,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+        )
         self.assertEqual(rc, 0)
         self.assertTrue(saw_clean_before_disk_check)
         self.assertEqual(list(staging_dir.iterdir()), [])
 
         # When staging_dir does not exist and disk check fails, staging_dir is not created
-        ide_rel = json.dumps({"version": "2.9.0", "execution_id": "1"}).encode()
-        ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        ide_update = json.dumps(
-            {
-                "sha256hash": "a" * 64,
-                "url": "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz",
-            }
-        ).encode()
-        urlopen_ide, _ = make_router(
-            {
-                cli.IDE_RELEASES_URL: (ide_rel, None),
-                ide_api: (ide_update, None),
-            }
-        )
+        ide_r, _ = ide_routes("2.9.0", "1", sha256="a" * 64, include_download=False)
+        urlopen_ide, _ = make_router(ide_r)
         low_disk = lambda _p: DiskUsage(10**9, 9 * 10**8, 10 * 1024 * 1024)
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
@@ -757,31 +757,8 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertIn("HTTP 404", str(ctx.exception))
         self.assertTrue(fp.closed)
 
-    def test_bounded_http_reads_and_download_overflow_abort_immediately(self) -> None:
-        class CountingStreamResponse:
-            def __init__(
-                self,
-                chunks: list[bytes],
-                headers: dict[str, str] | None = None,
-            ) -> None:
-                self._chunks = list(chunks)
-                self.headers = {} if headers is None else dict(headers)
-                self.reads = 0
-
-            def read(self, _size: int = -1) -> bytes:
-                self.reads += 1
-                if not self._chunks:
-                    return b""
-                return self._chunks.pop(0)
-
-            def __enter__(self) -> CountingStreamResponse:
-                return self
-
-            def __exit__(self, *_args: object) -> None:
-                return None
-
-        # 1. http_get_json rejects oversized body via Content-Length and via chunked stream
-        oversized_cl_resp = CountingStreamResponse(
+    def test_http_get_json_aborts_on_oversized_content_length_and_stream(self) -> None:
+        oversized_cl_resp = _CountingStreamResponse(
             [b"{}"], headers={"Content-Length": str(cli.MAX_JSON_BYTES + 1)}
         )
         with self.assertRaises(cli.UpdaterError) as ctx_cl:
@@ -792,7 +769,7 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertIn("maximum allowed size", str(ctx_cl.exception))
         self.assertEqual(oversized_cl_resp.reads, 0)
 
-        stream_resp = CountingStreamResponse([b"x" * 64, b"y" * 64, b"z" * 64, b"w" * 64])
+        stream_resp = _CountingStreamResponse([b"x" * 64, b"y" * 64, b"z" * 64, b"w" * 64])
         with self.assertRaises(cli.UpdaterError) as ctx_stream:
             cli.http_get_json(
                 "https://example.com/releases",
@@ -802,7 +779,7 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertIn("maximum allowed size", str(ctx_stream.exception))
         self.assertEqual(stream_resp.reads, 2)  # aborted immediately on chunk 2 without draining chunks 3-4
 
-        # 2. self_update rejects SHA256SUMS exceeding MAX_SUMS_BYTES and script exceeding MAX_SELF_UPDATE_BYTES
+    def test_self_update_rejects_oversized_sums_and_script(self) -> None:
         target = self.root / "antigravity-update"
         target.write_text("#!/usr/bin/env python3\nVERSION = '0.1.0'\n", encoding="utf-8")
         api_url = "https://api.github.com/repos/test/repo/releases/latest"
@@ -833,7 +810,7 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             )
         self.assertIn("maximum allowed size", str(ctx_sums.exception))
 
-        big_script_resp = CountingStreamResponse([b"a" * (64 * 1024)] * 50)
+        big_script_resp = _CountingStreamResponse([b"a" * (64 * 1024)] * 50)
 
         def urlopen_big_script(req: object, **_kw: object) -> object:
             url = req.full_url if hasattr(req, "full_url") else str(req)
@@ -855,9 +832,10 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertIn("maximum allowed size", str(ctx_script.exception))
         self.assertLess(big_script_resp.reads, 50)
 
-        # 3. download_and_verify rejects declared Content-Length > max_bytes before writing
+    def test_download_and_verify_aborts_immediately_on_overflow(self) -> None:
+        # 1. Declared Content-Length > max_bytes rejected before writing
         dest = self.root / "download.bin"
-        too_big_cl = CountingStreamResponse([b"abc"], headers={"Content-Length": "500"})
+        too_big_cl = _CountingStreamResponse([b"abc"], headers={"Content-Length": "500"})
         with self.assertRaises(cli.UpdaterError):
             cli.download_and_verify(
                 "https://example.com/pkg.tar.gz",
@@ -868,8 +846,8 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertEqual(too_big_cl.reads, 0)
         self.assertFalse(dest.exists())
 
-        # 4. download_and_verify aborts IMMEDIATELY when stream exceeds declared Content-Length
-        overflow_resp = CountingStreamResponse(
+        # 2. Stream exceeding declared Content-Length aborts immediately
+        overflow_resp = _CountingStreamResponse(
             [b"a" * 50, b"b" * 50, b"c" * 50, b"d" * 50, b"e" * 50],
             headers={"Content-Length": "100"},
         )
@@ -883,8 +861,8 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertIn("Content-Length", str(ctx_ovf.exception))
         self.assertEqual(overflow_resp.reads, 3)  # stopped immediately on chunk 3 without reading chunks 4-5
 
-        # 5. download_and_verify without Content-Length aborts immediately over max_bytes
-        unbounded_resp = CountingStreamResponse([b"a" * 60, b"b" * 60, b"c" * 60, b"d" * 60])
+        # 3. Missing Content-Length stream aborts immediately over max_bytes
+        unbounded_resp = _CountingStreamResponse([b"a" * 60, b"b" * 60, b"c" * 60, b"d" * 60])
         with self.assertRaises(cli.UpdaterError) as ctx_max:
             cli.download_and_verify(
                 "https://example.com/pkg.tar.gz",
@@ -1005,7 +983,7 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             self.assertEqual(mock_ctx.call_count, 1)
             self.assertEqual(mock_opener.call_count, 1)
 
-    def test_download_and_verify_skips_unused_sha256_and_unlinks_archive_early(self) -> None:
+    def test_download_and_verify_compute_sha256_flag(self) -> None:
         payload = b"hello-archive-payload" * 16
         expected_sha = hashlib.sha256(payload).hexdigest()
         url = "https://example.com/pkg.tar.gz"
@@ -1054,16 +1032,7 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
                 urlopen=urlopen,
             )
 
-        # 4. Full app install skips SHA-256 hashing AND unlinks package.tar.gz before extract_icon
-        hub_tar = build_hub_tarball()
-        hub_rel = json.dumps({"version": "2.36.0", "execution_id": "22"}).encode()
-        hub_dl = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-22/linux-x64/Antigravity.tar.gz"
-        urlopen_hub, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (hub_rel, None),
-                hub_dl: (hub_tar, {"Content-Length": str(len(hub_tar))}),
-            }
-        )
+    def test_install_skips_app_sha256_verifies_ide_and_unlinks_archive_early(self) -> None:
         archive_existed_at_icon: list[bool] = []
         real_extract_icon = cli.extract_icon
 
@@ -1073,11 +1042,12 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             archive_existed_at_icon.append(archive_file.exists())
             return real_extract_icon(variant_key, bundle_dir)
 
+        # 1. Full app install skips SHA-256 hashing AND unlinks package.tar.gz before extract_icon
+        app_r, _ = hub_routes("2.36.0", "22")
+        urlopen_hub, _ = make_router(app_r)
         with mock.patch.object(
             cli.hashlib, "sha256", side_effect=AssertionError("app install must not hash archive")
-        ), mock.patch.object(cli, "extract_icon", side_effect=spy_extract_icon), mock.patch.object(
-            cli, "_refresh_desktop_caches"
-        ):
+        ), mock.patch.object(cli, "extract_icon", side_effect=spy_extract_icon):
             rc_app = cli.install_or_update_variant(
                 "app",
                 self.paths,
@@ -1091,23 +1061,11 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertEqual(rc_app, 0)
         self.assertEqual(archive_existed_at_icon, [False])
 
-        # 5. Full ide install STILL verifies SHA-256 AND unlinks package.tar.gz before extract_icon
-        ide_tar = build_ide_tarball()
-        ide_sha = hashlib.sha256(ide_tar).hexdigest()
-        ide_rel = json.dumps({"version": "2.9.0"}).encode()
-        ide_dl = "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz"
-        ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        urlopen_ide, _ = make_router(
-            {
-                cli.IDE_RELEASES_URL: (ide_rel, None),
-                ide_api: (json.dumps({"sha256hash": ide_sha, "url": ide_dl}).encode(), None),
-                ide_dl: (ide_tar, {"Content-Length": str(len(ide_tar))}),
-            }
-        )
+        # 2. Full ide install STILL verifies SHA-256 AND unlinks package.tar.gz before extract_icon
+        ide_r, _ = ide_routes("2.9.0", exec_id=None)
+        urlopen_ide, _ = make_router(ide_r)
         archive_existed_at_icon.clear()
-        with mock.patch.object(cli, "extract_icon", side_effect=spy_extract_icon), mock.patch.object(
-            cli, "_refresh_desktop_caches"
-        ):
+        with mock.patch.object(cli, "extract_icon", side_effect=spy_extract_icon):
             rc_ide = cli.install_or_update_variant(
                 "ide",
                 self.paths,
@@ -1124,26 +1082,18 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
 
 class TestAtomicSwapAndLock(BaseUpdaterTestCase):
     def test_fresh_install_upgrade_prune_and_failure_rollback(self) -> None:
-        tar1 = build_hub_tarball()
-        rel1 = json.dumps({"version": "2.35.0", "execution_id": "1"}).encode()
-        url1 = f"{cli.HUB_DOWNLOAD_BASE}/2.35.0-1/linux-x64/Antigravity.tar.gz"
-        urlopen1, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel1, None),
-                url1: (tar1, {"Content-Length": str(len(tar1))}),
-            }
+        routes1, _ = hub_routes("2.35.0", "1")
+        urlopen1, _ = make_router(routes1)
+        cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen1,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
         )
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen1,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-            )
 
         v1_dir = self.paths.versions_dir("app") / "2.35.0"
         self.assertTrue(v1_dir.is_dir())
@@ -1154,14 +1104,8 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertTrue(os.access(v1_dir / "antigravity", os.X_OK))
 
         # Mid-way failure preserves v1
-        rel_bad = json.dumps({"version": "2.36.0", "execution_id": "2"}).encode()
-        url_bad = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-2/linux-x64/Antigravity.tar.gz"
-        urlopen_bad, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_bad, None),
-                url_bad: (b"corrupt", {"Content-Length": "7"}),
-            }
-        )
+        bad_routes, _ = hub_routes("2.36.0", "2", tarball=b"corrupt")
+        urlopen_bad, _ = make_router(bad_routes)
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
                 "app",
@@ -1176,24 +1120,18 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertEqual(self.paths.current_link("app").resolve(), v1_dir.resolve())
 
         # Successful upgrade swaps to v2 and prunes v1
-        tar2 = build_hub_tarball()
-        urlopen2, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_bad, None),
-                url_bad: (tar2, {"Content-Length": str(len(tar2))}),
-            }
+        routes2, _ = hub_routes("2.36.0", "2")
+        urlopen2, _ = make_router(routes2)
+        cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen2,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
         )
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen2,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-            )
         v2_dir = self.paths.versions_dir("app") / "2.36.0"
         self.assertEqual(self.paths.current_link("app").resolve(), v2_dir.resolve())
         self.assertFalse(v1_dir.exists())
@@ -1387,28 +1325,20 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         )
         self.assertTrue(extracted.is_dir())
 
-    def test_force_reinstall_and_upgrade_atomic_symlink_failure_rolls_back(self) -> None:
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "1"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-1/linux-x64/Antigravity.tar.gz"
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+    def test_force_reinstall_atomic_symlink_failure_rolls_back(self) -> None:
+        routes, _ = hub_routes("2.36.0", "1")
+        urlopen, _ = make_router(routes)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-            )
+        cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+        )
         ver_dir = self.paths.versions_dir("app") / "2.36.0"
         marker = ver_dir / "old-marker.txt"
         marker.write_text("keep-me\n", encoding="utf-8")
@@ -1450,15 +1380,14 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 )
                 self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
-        # Upgrade 2.36.0 -> 2.37.0 failing on bin_link restores current_link to 2.36.0
-        rel_37 = json.dumps({"version": "2.37.0", "execution_id": "2"}).encode()
-        url_37 = f"{cli.HUB_DOWNLOAD_BASE}/2.37.0-2/linux-x64/Antigravity.tar.gz"
-        urlopen_37, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_37, None),
-                url_37: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+    def test_upgrade_bin_symlink_failure_rolls_back(self) -> None:
+        ver_dir = seed_installed_variant(self.paths, "app", "2.36.0", with_binary=True)
+        marker = ver_dir / "old-marker.txt"
+        marker.write_text("keep-me\n", encoding="utf-8")
+
+        routes_37, _ = hub_routes("2.37.0", "2")
+        urlopen_37, _ = make_router(routes_37)
+        real_atomic_symlink = cli.atomic_symlink
 
         def fail_bin_symlink(target: Path | str, link_path: Path) -> None:
             if link_path == self.paths.bin_link("app"):
@@ -1484,7 +1413,9 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertTrue(marker.is_file())
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
-        # Broken symlink at target_dir is detected via _path_exists and replaced cleanly
+    def test_swap_replaces_broken_symlink_and_preserves_in_use_backup(self) -> None:
+        # 1. Broken symlink at target_dir is detected via _path_exists and replaced cleanly
+        self.paths.versions_dir("app").mkdir(parents=True, exist_ok=True)
         broken_target = self.paths.versions_dir("app") / "2.38.0"
         os.symlink("/nonexistent/broken-target", broken_target)
         extracted_38 = self.root / "extract_38" / "Antigravity"
@@ -1496,7 +1427,7 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
             [p.name for p in self.paths.versions_dir("app").iterdir() if ".bak-" in p.name], []
         )
 
-        # Active process referencing backup_dir preserves backup_dir after successful swap
+        # 2. Active process referencing backup_dir preserves backup_dir after successful swap
         extracted_38_b = self.root / "extract_38_b" / "Antigravity"
         extracted_38_b.mkdir(parents=True)
         (extracted_38_b / "antigravity").write_text("#!/bin/sh\n", encoding="utf-8")
@@ -1519,41 +1450,25 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         kept_baks = [p for p in self.paths.versions_dir("app").iterdir() if ".bak-" in p.name]
         self.assertEqual(len(kept_baks), 1)
 
-    def test_icon_and_desktop_integration_failure_rolls_back_swap_and_icon(self) -> None:
+    def test_upgrade_icon_or_desktop_failure_rolls_back_swap_and_icon(self) -> None:
         old_icon = FAKE_PNG + b"-old"
         new_icon = FAKE_PNG + b"-new"
-        tar_old = build_hub_tarball(icon_bytes=old_icon)
-        tar_new = build_hub_tarball(icon_bytes=new_icon)
-
-        rel1 = json.dumps({"version": "2.35.0", "execution_id": "1"}).encode()
-        url1 = f"{cli.HUB_DOWNLOAD_BASE}/2.35.0-1/linux-x64/Antigravity.tar.gz"
-        urlopen1, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel1, None),
-                url1: (tar_old, {"Content-Length": str(len(tar_old))}),
-            }
+        routes1, _ = hub_routes("2.35.0", "1", tarball=build_hub_tarball(icon_bytes=old_icon))
+        urlopen1, _ = make_router(routes1)
+        cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen1,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
         )
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen1,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-            )
         self.assertEqual(self.paths.icon_path("app").read_bytes(), old_icon)
 
-        rel2 = json.dumps({"version": "2.36.0", "execution_id": "2"}).encode()
-        url2 = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-2/linux-x64/Antigravity.tar.gz"
-        urlopen2, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel2, None),
-                url2: (tar_new, {"Content-Length": str(len(tar_new))}),
-            }
-        )
+        routes2, _ = hub_routes("2.36.0", "2", tarball=build_hub_tarball(icon_bytes=new_icon))
+        urlopen2, _ = make_router(routes2)
 
         # 1. Icon write failure rolls back swap and preserves old icon
         real_atomic_write = cli.atomic_write_bytes
@@ -1604,20 +1519,12 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertEqual(self.paths.icon_path("app").read_bytes(), old_icon)
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
-        # 3. Fresh install failure in write_desktop_integration removes newly created icon and links
-        ide_tar = build_ide_tarball(icon_bytes=new_icon)
-        ide_sha = hashlib.sha256(ide_tar).hexdigest()
-        ide_rel = json.dumps({"version": "2.9.0", "execution_id": "1"}).encode()
-        ide_dl = "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz"
-        ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        ide_update = json.dumps({"sha256hash": ide_sha, "url": ide_dl}).encode()
-        urlopen_ide, _ = make_router(
-            {
-                cli.IDE_RELEASES_URL: (ide_rel, None),
-                ide_api: (ide_update, None),
-                ide_dl: (ide_tar, {"Content-Length": str(len(ide_tar))}),
-            }
-        )
+    def test_fresh_install_desktop_failure_rolls_back_links_icon_and_legacy_desktop(self) -> None:
+        new_icon = FAKE_PNG + b"-new"
+        ide_r, _ = ide_routes("2.9.0", "1", tarball=build_ide_tarball(icon_bytes=new_icon))
+        urlopen_ide, _ = make_router(ide_r)
+
+        # 1. Fresh install failure in write_desktop_integration removes newly created icon and links
         with mock.patch.object(
             cli, "write_desktop_integration", side_effect=OSError("desktop fail")
         ):
@@ -1638,7 +1545,7 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertFalse((self.paths.versions_dir("ide") / "2.9.0").exists())
         self.assertEqual(list(self.paths.staging_dir("ide").iterdir()), [])
 
-        # 4. Mid-write_desktop_integration failure (e.g. KeyboardInterrupt in _refresh_desktop_caches)
+        # 2. Mid-write_desktop_integration failure (e.g. KeyboardInterrupt in _refresh_desktop_caches)
         #    rolls back newly written .desktop AND preserved -legacy.desktop, plus icon and swap.
         self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
         ide_desktop = self.paths.desktop_path("ide")
@@ -1665,22 +1572,15 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertFalse((self.paths.versions_dir("ide") / "2.9.0").exists())
         self.assertEqual(list(self.paths.staging_dir("ide").iterdir()), [])
 
-        # 5. _restore_symlink never deletes a regular file when prev_target is None
+        # 3. _restore_symlink never deletes a regular file when prev_target is None
         regular_file = self.root / "keep-regular-file"
         regular_file.write_text("do not delete\n", encoding="utf-8")
         cli._restore_symlink(regular_file, None)
         self.assertTrue(regular_file.is_file())
 
     def test_version_txt_uses_atomic_write_and_fsync(self) -> None:
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "3"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-3/linux-x64/Antigravity.tar.gz"
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes, _ = hub_routes("2.36.0", "3")
+        urlopen, _ = make_router(routes)
 
         real_atomic_write = cli.atomic_write_bytes
         real_fsync = os.fsync
@@ -1704,7 +1604,7 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
 
         with mock.patch.object(cli, "atomic_write_bytes", side_effect=spy_atomic_write), mock.patch.object(
             cli.os, "fsync", side_effect=spy_fsync
-        ), mock.patch.object(cli, "_refresh_desktop_caches"):
+        ):
             rc = cli.install_or_update_variant(
                 "app",
                 self.paths,
@@ -1721,15 +1621,8 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
     def test_sigterm_and_sighup_in_main_exit_128_plus_sig_clean_staging_and_restore_handlers(
         self,
     ) -> None:
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "4"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-4/linux-x64/Antigravity.tar.gz"
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes, _ = hub_routes("2.36.0", "4")
+        urlopen, _ = make_router(routes)
 
         orig_term = signal.getsignal(signal.SIGTERM)
         orig_hup = signal.getsignal(signal.SIGHUP)
@@ -1816,9 +1709,8 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
         os.symlink(target, pdir / "exe")
 
     def test_detects_active_and_deleted_and_ignores_unrelated_or_vanished(self) -> None:
-        active_exe = self.paths.variant_root("app") / "versions" / "2.35.0" / "antigravity"
-        self._add_fake_proc(101, str(active_exe))
-        self._add_fake_proc(202, f"{active_exe} (deleted)")
+        seed_running_pid(self.proc_root, self.paths, "app", 101, version="2.35.0")
+        seed_running_pid(self.proc_root, self.paths, "app", 202, version="2.35.0", deleted=True)
         self._add_fake_proc(303, "/usr/bin/bash")
         (self.proc_root / "404").mkdir()  # vanished exe symlink
         (self.proc_root / "not-a-pid").mkdir()
@@ -1827,18 +1719,10 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
         self.assertEqual(pids, [101, 202])
 
     def test_defer_non_interactive_and_interactive_decline_or_accept(self) -> None:
-        active_exe = self.paths.variant_root("app") / "versions" / "2.35.0" / "antigravity"
-        self._add_fake_proc(505, str(active_exe))
+        seed_running_pid(self.proc_root, self.paths, "app", 505, version="2.35.0")
 
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "1"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-1/linux-x64/Antigravity.tar.gz"
-        urlopen, seen = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes, dl_url = hub_routes("2.36.0", "1")
+        urlopen, seen = make_router(routes)
 
         # Non-interactive defers without swapping
         rc = cli.install_or_update_variant(
@@ -1885,9 +1769,7 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
         self.assertNotIn(dl_url, seen)
 
         # Interactive accept proceeds without killing
-        with mock.patch.object(cli, "_refresh_desktop_caches"), mock.patch.object(
-            os, "kill"
-        ) as mock_kill:
+        with mock.patch.object(os, "kill") as mock_kill:
             rc_yes = cli.install_or_update_variant(
                 "app",
                 self.paths,
@@ -1903,28 +1785,15 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
         self.assertIn(dl_url, seen)
         mock_kill.assert_not_called()
 
-    def test_pre_swap_toctou_non_tty_without_defer_and_tty_new_pids(self) -> None:
-        v1 = self.paths.versions_dir("app") / "2.35.0"
-        v1.mkdir(parents=True)
-        (v1 / "version.txt").write_text("2.35.0\n", encoding="utf-8")
-        (v1 / "antigravity").write_text("#!/bin/sh\n", encoding="utf-8")
-        cli.atomic_symlink(Path("versions") / "2.35.0", self.paths.current_link("app"))
-
-        tarball = build_hub_tarball()
-        rel_36 = json.dumps({"version": "2.36.0", "execution_id": "1"}).encode()
-        url_36 = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-1/linux-x64/Antigravity.tar.gz"
-        urlopen_36, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_36, None),
-                url_36: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+    def test_pre_swap_toctou_non_tty_defers_without_flag(self) -> None:
+        seed_installed_variant(self.paths, "app", "2.35.0", with_binary=True)
+        routes_36, _ = hub_routes("2.36.0", "1")
+        urlopen_36, _ = make_router(routes_36)
         real_extract_icon = cli.extract_icon
 
-        # 1. Non-TTY WITHOUT --defer-if-running defers if PID starts during download
         def spawn_pid_7777(variant_key: str, bundle_dir: Path) -> bytes:
             data = real_extract_icon(variant_key, bundle_dir)
-            self._add_fake_proc(7777, str(v1 / "antigravity"))
+            seed_running_pid(self.proc_root, self.paths, "app", 7777, version="2.35.0")
             return data
 
         out_non_tty = io.StringIO()
@@ -1944,15 +1813,17 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
         self.assertIn("deferring update", out_non_tty.getvalue())
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.35.0")
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
-        (self.proc_root / "7777" / "exe").unlink()
-        (self.proc_root / "7777").rmdir()
 
-        # 2. Interactive TTY with new PID appearing mid-download prompts and respects "n"
+    def test_pre_swap_toctou_tty_prompts_for_new_pid_mid_download(self) -> None:
+        seed_installed_variant(self.paths, "app", "2.35.0", with_binary=True)
+        routes_36, _ = hub_routes("2.36.0", "1")
+        urlopen_36, _ = make_router(routes_36)
+        real_extract_icon = cli.extract_icon
         prompts: list[str] = []
 
         def spawn_pid_8888(variant_key: str, bundle_dir: Path) -> bytes:
             data = real_extract_icon(variant_key, bundle_dir)
-            self._add_fake_proc(8888, str(v1 / "antigravity"))
+            seed_running_pid(self.proc_root, self.paths, "app", 8888, version="2.35.0")
             return data
 
         out_tty_no = io.StringIO()
@@ -1977,35 +1848,37 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.35.0")
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
-        # 3. Interactive TTY does NOT re-prompt for already-confirmed initial PID (8888)
+    def test_pre_swap_tty_does_not_reprompt_already_confirmed_pid(self) -> None:
+        seed_installed_variant(self.paths, "app", "2.35.0", with_binary=True)
+        seed_running_pid(self.proc_root, self.paths, "app", 8888, version="2.35.0")
+        routes_36, _ = hub_routes("2.36.0", "1")
+        urlopen_36, _ = make_router(routes_36)
+
         prompts_once: list[str] = []
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_once = cli.install_or_update_variant(
-                "app",
-                self.paths,
-                defer_if_running=False,
-                assume_yes=False,
-                machine="x86_64",
-                urlopen=urlopen_36,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=True,
-                input_fn=lambda p: prompts_once.append(p) or "y",
-                out=io.StringIO(),
-            )
+        rc_once = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            defer_if_running=False,
+            assume_yes=False,
+            machine="x86_64",
+            urlopen=urlopen_36,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            input_fn=lambda p: prompts_once.append(p) or "y",
+            out=io.StringIO(),
+        )
         self.assertEqual(rc_once, 0)
         self.assertEqual(len(prompts_once), 1)
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
 
-        # 4. Interactive TTY with confirmed initial PID (8888) DOES prompt for new PID (9999)
-        rel_37 = json.dumps({"version": "2.37.0", "execution_id": "2"}).encode()
-        url_37 = f"{cli.HUB_DOWNLOAD_BASE}/2.37.0-2/linux-x64/Antigravity.tar.gz"
-        urlopen_37, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_37, None),
-                url_37: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+    def test_pre_swap_tty_prompts_for_newly_spawned_pid_after_initial_confirm(self) -> None:
+        seed_installed_variant(self.paths, "app", "2.36.0", with_binary=True)
+        seed_running_pid(self.proc_root, self.paths, "app", 8888, version="2.36.0")
+        routes_37, _ = hub_routes("2.37.0", "2")
+        urlopen_37, _ = make_router(routes_37)
+        real_extract_icon = cli.extract_icon
+
         answers = iter(["y", "n"])
         prompt_count = 0
 
@@ -2016,9 +1889,7 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
 
         def spawn_pid_9999(variant_key: str, bundle_dir: Path) -> bytes:
             data = real_extract_icon(variant_key, bundle_dir)
-            self._add_fake_proc(
-                9999, str(self.paths.versions_dir("app") / "2.36.0" / "antigravity")
-            )
+            seed_running_pid(self.proc_root, self.paths, "app", 9999, version="2.36.0")
             return data
 
         out_two = io.StringIO()
@@ -2047,36 +1918,24 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
         v_idle.mkdir(parents=True)
         (v_idle / "version.txt").write_text("2.34.0\n", encoding="utf-8")
 
-        v_running = self.paths.versions_dir("app") / "2.35.0"
-        v_running.mkdir(parents=True)
-        (v_running / "version.txt").write_text("2.35.0\n", encoding="utf-8")
-        (v_running / "antigravity").write_text("#!/bin/sh\n", encoding="utf-8")
-        cli.atomic_symlink(Path("versions") / "2.35.0", self.paths.current_link("app"))
-        self._add_fake_proc(505, str(v_running / "antigravity"))
+        v_running = seed_installed_variant(self.paths, "app", "2.35.0", with_binary=True)
+        seed_running_pid(self.proc_root, self.paths, "app", 505, version="2.35.0")
 
-        tarball = build_hub_tarball()
-        rel_36 = json.dumps({"version": "2.36.0", "execution_id": "5"}).encode()
-        url_36 = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-5/linux-x64/Antigravity.tar.gz"
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_36, None),
-                url_36: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes_36, _ = hub_routes("2.36.0", "5")
+        urlopen, _ = make_router(routes_36)
 
         out = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.main(
-                ["update", "--mode", "app", "--yes"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=True,
-                out=out,
-                err=io.StringIO(),
-            )
+        rc = cli.main(
+            ["update", "--mode", "app", "--yes"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            out=out,
+            err=io.StringIO(),
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
         self.assertTrue(v_running.is_dir())
@@ -2096,11 +1955,9 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
         self.assertTrue(stray_file.is_file())
 
     def test_find_running_pids_by_variant_single_proc_scan(self) -> None:
-        app_exe = self.paths.variant_root("app") / "versions" / "2.36.0" / "antigravity"
-        ide_exe = self.paths.variant_root("ide") / "versions" / "2.9.0" / "antigravity-ide"
-        self._add_fake_proc(301, str(app_exe))
-        self._add_fake_proc(102, f"{app_exe} (deleted)")
-        self._add_fake_proc(205, str(ide_exe))
+        seed_running_pid(self.proc_root, self.paths, "app", 301, version="2.36.0")
+        seed_running_pid(self.proc_root, self.paths, "app", 102, version="2.36.0", deleted=True)
+        seed_running_pid(self.proc_root, self.paths, "ide", 205, version="2.9.0")
         self._add_fake_proc(999, "/usr/bin/python3")
 
         real_scandir = os.scandir
@@ -2265,9 +2122,8 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
         sys_ide = self.sys_apps / "antigravity-ide.desktop"
         sys_ide.write_text("[Desktop Entry]\nExec=/usr/share/antigravity/ide\n", encoding="utf-8")
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            repo_app = cli.write_desktop_integration("app", self.paths)
-            repo_ide = cli.write_desktop_integration("ide", self.paths)
+        repo_app = cli.write_desktop_integration("app", self.paths)
+        repo_ide = cli.write_desktop_integration("ide", self.paths)
 
         self.assertTrue(repo_app)
         self.assertTrue(repo_ide)
@@ -2343,6 +2199,9 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
                 with self.assertRaises(cli.UpdaterError):
                     cli._format_desktop_exec_arg(Path(bad))
 
+class TestRefreshDesktopCaches(BaseUpdaterTestCase):
+    isolate_desktop_caches = False
+
     def test_refresh_desktop_caches_passes_double_dash(self) -> None:
         hicolor = self.paths.xdg_data_home / "icons" / "hicolor"
         hicolor.mkdir(parents=True)
@@ -2350,7 +2209,7 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
 
         def fake_run(cmd, **_kwargs):
             recorded.append(list(cmd))
-            return mock.Mock(returncode=0)
+            return fake_completed(cmd, 0)
 
         with mock.patch.object(cli.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), mock.patch.object(
             cli.subprocess, "run", side_effect=fake_run
@@ -2675,30 +2534,13 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertFalse(self.paths.lock_path.exists())
 
     def _seed_installed_variant(self, variant_key: str, version: str) -> Path:
-        ver_dir = self.paths.versions_dir(variant_key) / version
-        ver_dir.mkdir(parents=True, exist_ok=True)
-        (ver_dir / "version.txt").write_text(f"{version}\n", encoding="utf-8")
-        cli.atomic_symlink(Path("versions") / version, self.paths.current_link(variant_key))
-        return ver_dir
+        return seed_installed_variant(self.paths, variant_key, version, with_binary=False)
 
     def test_main_check_json_and_human_output(self) -> None:
         self._seed_installed_variant("app", "2.36.0")
-        hub_rel = json.dumps({"version": "2.36.0", "execution_id": "10"}).encode()
-        ide_rel = json.dumps({"version": "2.9.0", "execution_id": "20"}).encode()
-        ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        ide_update = json.dumps(
-            {
-                "sha256hash": "a" * 64,
-                "url": "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity IDE.tar.gz",
-            }
-        ).encode()
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (hub_rel, None),
-                cli.IDE_RELEASES_URL: (ide_rel, None),
-                ide_api: (ide_update, None),
-            }
-        )
+        app_r, _ = hub_routes("2.36.0", "10", include_download=False)
+        ide_r, _ = ide_routes("2.9.0", "20", sha256="a" * 64, include_download=False)
+        urlopen, _ = make_router({**app_r, **ide_r})
 
         json_out = io.StringIO()
         rc_json = cli.main(
@@ -2755,10 +2597,8 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertIn("Antigravity IDE: installed=not installed, latest=2.9.0 (update available)", text)
 
     def test_main_status_reports_variants_pids_and_timer_state(self) -> None:
-        ver_dir = self._seed_installed_variant("app", "2.36.0")
-        pdir = self.proc_root / "4242"
-        pdir.mkdir(parents=True)
-        os.symlink(str(ver_dir / "antigravity"), pdir / "exe")
+        self._seed_installed_variant("app", "2.36.0")
+        seed_running_pid(self.proc_root, self.paths, "app", 4242, version="2.36.0")
 
         out = io.StringIO()
         rc = cli.main(
@@ -2800,27 +2640,19 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertFalse(self.paths.lock_path.exists())
 
         self._seed_installed_variant("app", "2.35.0")
-        tarball = build_hub_tarball()
-        hub_rel = json.dumps({"version": "2.36.0", "execution_id": "77"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-77/linux-x64/Antigravity.tar.gz"
-        urlopen, seen = make_router(
-            {
-                cli.HUB_RELEASES_URL: (hub_rel, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
+        routes, _ = hub_routes("2.36.0", "77")
+        urlopen, seen = make_router(routes)
+        rc_upgrade = cli.main(
+            ["update", "--mode", "all"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+            err=io.StringIO(),
         )
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_upgrade = cli.main(
-                ["update", "--mode", "all"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                out=io.StringIO(),
-                err=io.StringIO(),
-            )
         self.assertEqual(rc_upgrade, 0)
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
         self.assertIsNone(cli.get_installed_version("ide", self.paths)[0])
@@ -2962,7 +2794,7 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertEqual(seen, [])
 
     def test_top_level_help_lists_public_subcommands_and_hides_internal_plumbing(self) -> None:
-        help_text = cli.build_parser().format_help()
+        help_text = render_cli_help(["--help"])
         for cmd in ("install", "update", "check", "status", "self-update", "uninstall", "timer", "config"):
             self.assertIn(cmd, help_text)
         for hidden in ("background-check", "notify-wait", "launch-update"):
@@ -2999,10 +2831,6 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertEqual(launch_args.mode, "ide")
 
     def test_public_subcommand_help_documents_flags_and_consistent_naming(self) -> None:
-        parser = cli.build_parser()
-        subparsers_action = next(
-            action for action in parser._actions if isinstance(action, cli.argparse._SubParsersAction)
-        )
         expected_flags = {
             "install": ["--mode", "--user", "--url", "--dry-run", "--yes", "--force", "--defer-if-running", "--no-timer"],
             "update": ["--mode", "--dry-run", "--yes", "--force", "--defer-if-running"],
@@ -3010,19 +2838,19 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
             "status": [],
             "self-update": ["--dry-run", "--force"],
             "uninstall": ["--app", "--agent", "--ide", "--both", "--user", "--self", "--purge", "--dry-run", "--yes"],
-            "timer": ["action"],
+            "timer": ["{enable,disable,status}"],
             "config": ["--auto-update", "--show"],
         }
         for cmd, flags in expected_flags.items():
-            subparser = subparsers_action.choices[cmd]
-            sub_help = subparser.format_help()
-            self.assertNotIn("(Hub)", sub_help)
-            for flag in flags:
-                self.assertIn(flag, sub_help)
-            for action in subparser._actions:
-                if action.dest == "help":
-                    continue
-                self.assertTrue(action.help, f"{cmd} flag {action.option_strings or action.dest} missing help text")
+            with self.subTest(command=cmd):
+                sub_help = render_cli_help([cmd, "--help"])
+                self.assertNotIn("(Hub)", sub_help)
+                for flag in flags:
+                    self.assertIn(flag, sub_help)
+                entries = _parse_rendered_help_entries(sub_help)
+                self.assertTrue(entries, f"{cmd} --help rendered no argument entries")
+                for head, desc in entries:
+                    self.assertTrue(desc, f"{cmd} flag/arg {head!r} missing help text")
 
     def test_prompt_install_mode_copy_and_choices(self) -> None:
         out_app = io.StringIO()
@@ -3034,6 +2862,46 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
 
         out_ide = io.StringIO()
         self.assertEqual(cli._prompt_install_mode(lambda _p: "2", out_ide), "ide")
+
+
+class TestFreshParserConstruction(BaseUpdaterTestCase):
+    use_cached_parser = False
+
+    def test_fresh_build_parser_bypasses_cache_and_parses_all_commands(self) -> None:
+        fresh = cli.build_parser()
+        self.assertIsNot(fresh, get_cached_parser())
+        self.assertIsNot(fresh, cli.build_parser())
+
+        ver_buf = io.StringIO()
+        with contextlib.redirect_stdout(ver_buf):
+            with self.assertRaises(SystemExit) as ver_exit:
+                fresh.parse_args(["--version"])
+        self.assertEqual(ver_exit.exception.code, 0)
+        self.assertIn(f"antigravity-update {cli.VERSION}", ver_buf.getvalue())
+
+        top_help = render_cli_help(["--help"], parser=fresh)
+        for cmd in ("install", "update", "check", "status", "self-update", "uninstall", "timer", "config"):
+            self.assertIn(cmd, top_help)
+        for hidden in ("background-check", "notify-wait", "launch-update"):
+            self.assertNotIn(hidden, top_help)
+
+        samples = (
+            (["install", "--mode", "agent", "--user", "--dry-run", "-y", "--force", "--defer-if-running", "--no-timer"], "install"),
+            (["update", "--mode", "all", "--dry-run", "--yes", "--force", "--defer-if-running"], "update"),
+            (["check", "--mode", "ide", "--json"], "check"),
+            (["status"], "status"),
+            (["self-update", "--dry-run", "--force"], "self-update"),
+            (["uninstall", "--agent", "--user", "--purge", "--dry-run", "-y"], "uninstall"),
+            (["timer", "status"], "timer"),
+            (["config", "--auto-update", "off", "--show"], "config"),
+            (["background-check"], "background-check"),
+            (["notify-wait", "--mode", "all", "--summary", "S", "--body", "B", "--icon", "I"], "notify-wait"),
+            (["launch-update", "--mode", "app"], "launch-update"),
+        )
+        for argv, expected_cmd in samples:
+            with self.subTest(argv=argv):
+                ns = fresh.parse_args(argv)
+                self.assertEqual(ns.command, expected_cmd)
 
 
 if __name__ == "__main__":
