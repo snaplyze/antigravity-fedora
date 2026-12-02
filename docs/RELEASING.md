@@ -56,7 +56,7 @@ Optionally verify the one-line installer without changing the current machine:
 
 ```bash
 tmp="$(mktemp -d)"
-HOME="$tmp" bash <(curl -fsSL https://raw.githubusercontent.com/snaplyze/antigravity-fedora/main/install.sh) --dry-run --mode app
+env -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$tmp" bash <(curl -fsSL https://raw.githubusercontent.com/snaplyze/antigravity-fedora/main/install.sh) --dry-run --mode app
 rm -rf "$tmp"
 ```
 

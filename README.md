@@ -22,7 +22,7 @@ Unofficial installer and updater for **Antigravity 2.0** and **Antigravity IDE**
 
 ## Requirements
 
-- A current Fedora release (Workstation, Silverblue, Kinoite, or another Fedora desktop).
+- A current Fedora release (Workstation, Silverblue, Kinoite, or another Fedora desktop) on `x86_64` or `aarch64`.
 - Python 3.10 or newer.
 - `curl`, `sha256sum`, and `tar`.
 - `~/.local/bin` on your `PATH`.
@@ -84,12 +84,15 @@ Auto-update is opt-in. The default is notification-only.
 
 ## Configuration
 
-The installer and uninstaller understand these environment variables:
+The bootstrap scripts and `antigravity-update` understand these environment variables:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ANTIGRAVITY_RELEASE_REPO` | `snaplyze/antigravity-fedora` | GitHub repository that hosts `antigravity-update` releases. |
-| `ANTIGRAVITY_RELEASE_BASE_URL` | derived from the repository | Override the release download base URL, useful for mirrors and testing. |
+| `ANTIGRAVITY_RELEASE_REPO` | `snaplyze/antigravity-fedora` | GitHub repository for `install.sh`, `uninstall.sh`, and `antigravity-update self-update`. |
+| `ANTIGRAVITY_RELEASE_BASE_URL` | derived from the repository | Override the release download base URL for `install.sh` and `uninstall.sh` (bypasses a local sibling CLI; useful for mirrors and testing). |
+| `ANTIGRAVITY_RELEASE_API_URL` | `https://api.github.com/repos/<ANTIGRAVITY_RELEASE_REPO>/releases/latest` | Override the GitHub Releases API endpoint (HTTPS only) used by `antigravity-update self-update`. |
+
+`antigravity-update` also respects `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and `XDG_STATE_HOME` (launchers are still placed in `~/.local/bin`).
 
 ## Troubleshooting
 
