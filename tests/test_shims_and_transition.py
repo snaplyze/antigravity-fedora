@@ -286,6 +286,8 @@ class TestInstallShim(ShimTestCase):
             "https://releases.example.test/v1?q=1",
             "https://releases.example.test/v1#frag",
             "https://releases.example.test/v1 2",
+            "https://releases.example.test/v1\x07",
+            "https://releases.example.test/v1\n",
             "-o/tmp/pwn",
             "///",
         )
@@ -407,12 +409,15 @@ class TestInstallShim(ShimTestCase):
         write_stub_cli(clone_dir / "antigravity-update", "stage-fail")
 
         target_bin_dir = self.home / ".local" / "bin"
-        (target_bin_dir / "antigravity-update").mkdir(parents=True)
+        target_cli_dir = target_bin_dir / "antigravity-update"
+        target_cli_dir.mkdir(parents=True)
 
         res = self.run_shim(clone_dir / "install.sh", ["--mode", "app", "-y"])
         self.assertNotEqual(res.returncode, 0)
+        self.assertNotEqual(res.returncode, 126, res.stderr)
         self.assertFalse(self.record.exists())
         self.assertEqual([p.name for p in target_bin_dir.iterdir()], ["antigravity-update"])
+        self.assertEqual(list(target_cli_dir.iterdir()), [])
 
 
 class TestUninstallShim(ShimTestCase):
@@ -583,6 +588,8 @@ class TestUninstallShim(ShimTestCase):
             "https://releases.example.test/v1?q=1",
             "https://releases.example.test/v1#frag",
             "https://releases.example.test/v1 2",
+            "https://releases.example.test/v1\x07",
+            "https://releases.example.test/v1\n",
             "-o/tmp/pwn",
         )
         for bad_url in bad_urls:

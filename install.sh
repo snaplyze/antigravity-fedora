@@ -183,7 +183,7 @@ else
         STAGE_CLI="$(mktemp -- "$TARGET_DIR/.antigravity-update.tmp.XXXXXX")"
         cp -- "$SOURCE_CLI" "$STAGE_CLI"
         chmod 0755 -- "$STAGE_CLI"
-        mv -f -- "$STAGE_CLI" "$TARGET_CLI"
+        mv -fT -- "$STAGE_CLI" "$TARGET_CLI"
         STAGE_CLI=""
     fi
 
