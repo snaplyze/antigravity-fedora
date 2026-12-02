@@ -8,8 +8,9 @@ Antigravity Fedora is designed around four constraints:
 - **Fedora Atomic friendly.** Nothing is layered with `rpm-ostree`.
 - **Safe updates.** Downloads are staged, verified where possible, and activated
   with atomic symlink swaps.
-- **Small dependency surface.** The CLI uses only the Python standard library;
-  the shell shims use `bash`, `curl`, and `sha256sum`.
+- **Small dependency surface.** The CLI uses only the Python standard library
+  (plus `tar` for archive extraction); the shell shims use `bash`, `curl`,
+  `sha256sum`, and `python3` (to invoke the CLI).
 
 ## Components
 
@@ -62,13 +63,13 @@ The two variants are:
 1. Resolve the upstream release metadata for the selected architecture.
 2. Download the archive into a per-run staging directory.
 3. Verify the checksum when upstream exposes one; otherwise enforce the
-   advertised content length and record the computed digest.
+   advertised content length.
 4. Extract into staging and validate the expected executable.
 5. Install the version into `versions/<version>`.
 6. Atomically swap the `current` symlink and the user launcher symlinks.
 7. Rebuild desktop entries and migrate icons when needed.
-8. Remove the staging directory and prune old versions only after a successful
-   activation.
+8. Prune old versions only after a successful activation, and always remove
+   the per-run staging directory on exit.
 
 A failed download or extraction leaves the existing `current` installation
 untouched. An update lock in the state directory prevents concurrent runs.
@@ -82,9 +83,11 @@ its launcher is preserved with a `-legacy` suffix so both versions can coexist.
 
 ## Background updates
 
-The systemd user timer runs `antigravity-update check` on a schedule. When a new
-release is available, the CLI sends a clickable desktop notification and can
-offer to launch the updater in a terminal. Automatic installation is opt-in via
+The systemd user timer runs the internal `antigravity-update background-check`
+subcommand on a schedule (checking network reachability via `nm-online` and
+deduplicating alerts via `state.json`). When a new release is available, the CLI
+sends a clickable desktop notification and can offer to launch the updater in a
+terminal. Automatic installation is opt-in via
 `antigravity-update config --auto-update on`.
 
 ## Security model
@@ -103,8 +106,9 @@ offer to launch the updater in a terminal. Automatic installation is opt-in via
 
 The release workflow is described in [RELEASING.md](RELEASING.md). In short: a
 version tag triggers checks, tests, asset staging, and a GitHub Release containing
-`antigravity-update` and `SHA256SUMS`. The installer always consumes the latest
-release assets, never a mutable branch copy.
+`antigravity-update` and `SHA256SUMS`. When bootstrapping remotely, `install.sh`
+downloads `antigravity-update` and `SHA256SUMS` from the latest GitHub Release
+(or `ANTIGRAVITY_RELEASE_BASE_URL`), never a mutable branch copy of the CLI.
 
 ## Testing
 

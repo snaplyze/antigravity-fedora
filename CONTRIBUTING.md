@@ -9,7 +9,7 @@ By participating, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 ## Requirements
 
 - Python 3.10 or newer.
-- `bash`, `shellcheck`, and the tools listed in the README.
+- `make`, `bash`, `shellcheck`, and the tools listed in the README.
 - `ruff` and `PyYAML` from `requirements-dev.txt`.
 
 ## Development setup
