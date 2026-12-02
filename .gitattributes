@@ -1,0 +1,8 @@
+* text=auto eol=lf
+
+*.png binary
+*.tar.gz binary
+
+*.py text diff=python
+*.sh text eol=lf
+antigravity-update text eol=lf

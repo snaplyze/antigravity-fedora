@@ -1,0 +1,114 @@
+# Architecture
+
+## Goals
+
+Antigravity Fedora is designed around four constraints:
+
+- **No root for normal use.** Apps, launchers, icons, and state live in the user's home.
+- **Fedora Atomic friendly.** Nothing is layered with `rpm-ostree`.
+- **Safe updates.** Downloads are staged, verified where possible, and activated
+  with atomic symlink swaps.
+- **Small dependency surface.** The CLI uses only the Python standard library;
+  the shell shims use `bash`, `curl`, and `sha256sum`.
+
+## Components
+
+### Bootstrap shims
+
+`install.sh` and `uninstall.sh` are small bootstrapping wrappers.
+
+- `install.sh` uses a sibling `antigravity-update` from a clone when available.
+  Otherwise it downloads the CLI and `SHA256SUMS` from the latest GitHub
+  Release, verifies the checksum, installs the CLI in `~/.local/bin`, and runs
+  `antigravity-update install`. `--dry-run` never persists the downloaded CLI.
+- `uninstall.sh` prefers the installed CLI in `~/.local/bin`, then a sibling CLI
+  from a clone, then an `antigravity-update` found on `PATH`. If none exists, it
+  downloads and verifies the CLI in a temporary directory and runs
+  `antigravity-update uninstall` without persisting it.
+- Both wrappers remove temporary downloads on exit and surface checksum
+  failures before executing the downloaded CLI.
+
+### `antigravity-update`
+
+`antigravity-update` is a single-file Python CLI. It handles variant resolution,
+downloads, extraction, desktop integration, systemd units, notifications,
+updates, migration, and uninstall.
+
+The two variants are:
+
+- `app`: Antigravity 2.0, launcher `antigravity`.
+- `ide`: Antigravity IDE, launcher `antigravity-ide`.
+
+`agent` is accepted as an alias for `app`.
+
+## Install layout
+
+| Path | Purpose |
+| --- | --- |
+| `~/.local/share/antigravity-fedora/app/` | App versions, staging, and the `current` symlink. |
+| `~/.local/share/antigravity-fedora/ide/` | IDE versions, staging, and the `current` symlink. |
+| `~/.local/bin/antigravity` | App launcher symlink. |
+| `~/.local/bin/antigravity-ide` | IDE launcher symlink. |
+| `~/.local/bin/antigravity-update` | The updater CLI. |
+| `~/.local/share/applications/` | Desktop entries. |
+| `~/.local/share/icons/hicolor/512x512/apps/` | App icons. |
+| `~/.config/antigravity-update/config.json` | Auto-update and timer preferences. |
+| `~/.config/systemd/user/antigravity-update.service` | Background check service. |
+| `~/.config/systemd/user/antigravity-update.timer` | Background check timer. |
+| `~/.local/state/antigravity-update/` | Lock file and notification state. |
+
+## Install and update flow
+
+1. Resolve the upstream release metadata for the selected architecture.
+2. Download the archive into a per-run staging directory.
+3. Verify the checksum when upstream exposes one; otherwise enforce the
+   advertised content length and record the computed digest.
+4. Extract into staging and validate the expected executable.
+5. Install the version into `versions/<version>`.
+6. Atomically swap the `current` symlink and the user launcher symlinks.
+7. Rebuild desktop entries and migrate icons when needed.
+8. Remove the staging directory and prune old versions only after a successful
+   activation.
+
+A failed download or extraction leaves the existing `current` installation
+untouched. An update lock in the state directory prevents concurrent runs.
+
+## Desktop integration
+
+Desktop entries are generated locally. They point at the user-local launcher,
+use the upstream window class, and enable Wayland flags when appropriate. A
+right-click action exposes **Check for Updates**. If Antigravity 1.x is present,
+its launcher is preserved with a `-legacy` suffix so both versions can coexist.
+
+## Background updates
+
+The systemd user timer runs `antigravity-update check` on a schedule. When a new
+release is available, the CLI sends a clickable desktop notification and can
+offer to launch the updater in a terminal. Automatic installation is opt-in via
+`antigravity-update config --auto-update on`.
+
+## Security model
+
+- Normal installs and updates never require root.
+- Release assets are verified against `SHA256SUMS`.
+- Upstream checksums are used when provided.
+- Archives are extracted only inside a dedicated staging directory, and activation
+  is a separate atomic step.
+- State and configuration files are written with restricted permissions where
+  they contain user-specific data.
+- Legacy system cleanup is the only path that may invoke `sudo`, and it always
+  shows the exact commands first.
+
+## Release flow
+
+The release workflow is described in [RELEASING.md](RELEASING.md). In short: a
+version tag triggers checks, tests, asset staging, and a GitHub Release containing
+`antigravity-update` and `SHA256SUMS`. The installer always consumes the latest
+release assets, never a mutable branch copy.
+
+## Testing
+
+The test suite is offline. It mocks HTTP responses, uses temporary homes, and
+exercises the CLI, shell shims, desktop integration, systemd unit rendering, and
+workflow definitions. Run `make test` for the suite and `make lint` for static
+checks.

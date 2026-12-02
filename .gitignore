@@ -1,0 +1,16 @@
+# Downloaded source tarballs
+Antigravity.tar.gz
+Antigravity IDE.tar.gz
+*.tar.gz
+.vscode/
+.antigravitycli/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/
