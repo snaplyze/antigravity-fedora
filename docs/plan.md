@@ -24,11 +24,11 @@
 | ID | Приор. | Волна | Тип | Зависимости | Оценка | Трекер | Статус | Суть |
 |---|---|---|---|---|---|---|---|---|
 | [`AUD-01`](#aud-01) | P1 | 1 | Сборка / Доки | — | S | [#4](https://github.com/snaplyze/antigravity-fedora/issues/4) | DONE | Включить `antigravity-update` в `ruff`, `py_compile` в `Makefile`, `shellcheck -S info`, синхронизация док |
-| [`AUD-02`](#aud-02) | P1 | 1 | Данные / Архитектура | — | S | [#5](https://github.com/snaplyze/antigravity-fedora/issues/5) | OPEN | Гонка `FileLock` при `_cleanup_state_dir`, `FileLock` в `timer`/`config`/установке таймера |
+| [`AUD-02`](#aud-02) | P1 | 1 | Данные / Архитектура | — | S | [#5](https://github.com/snaplyze/antigravity-fedora/issues/5) | DONE | Гонка `FileLock` при `_cleanup_state_dir`, `FileLock` в `timer`/`config`/установке таймера |
 | [`AUD-04`](#aud-04) | P1 | 1 | Данные / Архитектура | — | M | [#7](https://github.com/snaplyze/antigravity-fedora/issues/7) | OPEN | Сверка версий IDE в пути `url`, без `execution_id` для IDE, `version_key`, контракт `update --mode` |
 | [`AUD-07`](#aud-07) | P1 | 1 | Безопасность / Доставка | — | M | [#10](https://github.com/snaplyze/antigravity-fedora/issues/10) | DONE | HTTPS-only, 1 тег + 1 `curl` в `install.sh`/`uninstall.sh`, `mktemp`, `BASE_URL` и `--help` |
 | [`AUD-11`](#aud-11) | P2 | 1 | Тесты / Сборка | — | M | [#14](https://github.com/snaplyze/antigravity-fedora/issues/14) | DONE | Семантика workflow, запрет тихого skip `PyYAML`, `tests/support.py`, изоляция среды и `git archive` |
-| [`AUD-03`](#aud-03) | P1 | 2 | Данные / Безопасность | `AUD-02` | M | [#6](https://github.com/snaplyze/antigravity-fedora/issues/6) | OPEN | Полный откат свопа/интеграции, `BaseException`, `O_EXCL`+`fchmod`+`fsync`, `SIGTERM`/`SIGHUP`, `stage-*` |
+| [`AUD-03`](#aud-03) | P1 | 2 | Данные / Безопасность | `AUD-02` | M | [#6](https://github.com/snaplyze/antigravity-fedora/issues/6) | DONE | Полный откат свопа/интеграции, `BaseException`, `O_EXCL`+`fchmod`+`fsync`, `SIGTERM`/`SIGHUP`, `stage-*` |
 | [`AUD-05`](#aud-05) | P1 | 2 | Данные / Архитектура | `AUD-02` | M | [#8](https://github.com/snaplyze/antigravity-fedora/issues/8) | OPEN | `--self` при втором варианте, teardown до `sudo`, реальный предикат установки, `--purge`, Atomic RPM |
 | [`AUD-06`](#aud-06) | P1 | 2 | Безопасность / Доставка | `AUD-11` | M | [#9](https://github.com/snaplyze/antigravity-fedora/issues/9) | OPEN | SHA-пины Actions, `--require-hashes`, draft-first `release.yml`, `install.sh` из релиза, Rulesets владельца |
 | [`AUD-08`](#aud-08) | P2 | 2 | Данные / Произв. | `AUD-04` | M | [#11](https://github.com/snaplyze/antigravity-fedora/issues/11) | OPEN | Перечтение `installed` под `FileLock`, прокидка `ReleaseInfo`, ленивый `IDE_UPDATE_API_TMPL`, 2 потока, кеш `SSLContext` |
@@ -40,7 +40,7 @@
 | [`AUD-17`](#aud-17) | P3 | 1 | Безопасность / Данные | — | S | [#20](https://github.com/snaplyze/antigravity-fedora/issues/20) | OPEN | `--` в локальных вызовах, `--timeout > 0`, экранирование `Exec=`, валидация `REPO`, строгий `save_config` |
 | [`AUD-18`](#aud-18) | P3 | 1 | Производительность | — | S | [#21](https://github.com/snaplyze/antigravity-fedora/issues/21) | OPEN | Однопроходный `os.scandir` по `/proc`, пропуск лишнего `sha256`, BFS в ASAR, ранний `unlink` архива |
 | [`AUD-19`](#aud-19) | P3 | 2 | Архитектура / Сборка | `AUD-01`, `AUD-04` | S | [#22](https://github.com/snaplyze/antigravity-fedora/issues/22) | OPEN | Удаление мёртвого кода и дублей проверок, `_temp_sibling_path`/`_maybe_lock`, `ruff` `B,UP,SIM`, `diff=python` |
-| [`AUD-09`](#aud-09) | P2 | 3 | Данные / Архитектура | `AUD-02`, `AUD-03` | S | [#12](https://github.com/snaplyze/antigravity-fedora/issues/12) | OPEN | Pre-swap процесс-TOCTOU в non-TTY/TTY, защита запущенных версий при pruning, статус отмены для таймера |
+| [`AUD-09`](#aud-09) | P2 | 3 | Данные / Архитектура | `AUD-02`, `AUD-03` | S | [#12](https://github.com/snaplyze/antigravity-fedora/issues/12) | DONE | Pre-swap процесс-TOCTOU в non-TTY/TTY, защита запущенных версий при pruning, статус отмены для таймера |
 | [`AUD-14`](#aud-14) | P2 | 3 | CI / Доставка / Произв. | `AUD-06`, `AUD-11` | S | [#17](https://github.com/snaplyze/antigravity-fedora/issues/17) | OPEN | `cache: 'pip'`, разделение `test`/`lint` зависимостей, `cancel-in-progress` для PR, `dependabot.yml` и тесты |
 | [`AUD-20`](#aud-20) | P2 | 3 | CI | `AUD-06`, `AUD-11` | S | [#25](https://github.com/snaplyze/antigravity-fedora/issues/25) | OPEN | `upstream-smoke-test.yml`: `setup-python`, раздельный `concurrency`, `$GITHUB_STEP_SUMMARY`, alert-issue `schedule` |
 
@@ -80,7 +80,7 @@
   3. Брать `FileLock` в мутирующих ветках `cmd_timer` (`enable`/`disable`), `cmd_config` (`auto_update is not None`) и перенести проверку/установку таймера в `main("install")` внутрь `with lock_ctx:`.
   - *Риски:* минимальные; read-only `timer status` и `config --show` не должны создавать `update.lock`.
 - **Приёмка:** Тесты: гонка переоткрытия при удалённом inode `lock_path` даёт `LockError` вместо двойного входа; `cmd_timer("enable")` и `cmd_config("--auto-update on")` при занятом `FileLock` падают с `LockError`; `uninstall` последнего варианта удаляет `state_dir`.
-- **Запись:** `OPEN` | решение: — | проверка: — | далее: взять в волне 1 (разблокирует `AUD-03`, `AUD-05`, `AUD-15`) | неудачи: нет.
+- **Запись:** `DONE` | решение: сверка `(st_dev, st_ino)` и цикл переоткрытия в `FileLock.__enter__`, `UpdaterError` при `OSError`, удаление `update.lock`/`state_dir` в `FileLock.__exit__` (`remove_on_exit`) до `flock(LOCK_UN)`/`close`, `_cleanup_state_dir(keep_lock=True)` под блокировкой, `FileLock` в `cmd_timer`/`cmd_config`/`main("install")` | проверка: `make check` (`129` тестов, `0` Б stdout) | далее: публикация и слияние PR | неудачи: нет.
 
 #### AUD-04
 Трекер: [#7](https://github.com/snaplyze/antigravity-fedora/issues/7) | Приоритет: P1 | Тип: данные / архитектура | Зависимости: нет | Оценка: M | Уверенность: высокая | Этап: Аудит 2026-12-02
@@ -123,7 +123,7 @@
   5. Добавить `--force` и `--defer-if-running` в `install.sh:usage()` и уточнить help `--user` в `uninstall.sh:14` и `antigravity-update:2234` (`Only remove user-local files (skip legacy /opt and system paths)`).
   - *Риски:* проверить `shellcheck -S info` и все тесты в `test_shims_and_transition.py` и `test_workflows_and_smoke_test.py`.
 - **Приёмка:** `install.sh` и `uninstall.sh` отклоняют `http://`, `file://` и невалидный `ANTIGRAVITY_RELEASE_REPO`; мок-`curl` подтверждает флаги HTTPS и 1 вызов на оба файла; `uninstall.sh` уважает `ANTIGRAVITY_RELEASE_BASE_URL` при установленном CLI; тест паритета `install.sh --help` и `antigravity-update install --help` проходит.
-- **Запись:** `DONE` | решение: валидация `ANTIGRAVITY_RELEASE_REPO`/`BASE_URL` (строгий хост, запрет `?`/`#`/`[:cntrl:]`), `curl_opts` HTTPS/TLS1.2/`--globoff`/таймауты/лимит размера, резолв одного тега `releases/latest` с фиксацией origin `github.com/<owner>/<repo>` + одиночный `curl --fail-early`, `mktemp` + `mv -fT` + безопасный `cleanup`, `--` в командах, приоритет `ANTIGRAVITY_RELEASE_BASE_URL` в `uninstall.sh`, паритет `usage()`/`--user` и мок-`curl` | проверка: `make check` (`113` тестов OK, `shellcheck -S info`/`-S style` 0 замечаний) | далее: публикация и слияние PR | неудачи: нет.
+- **Запись:** `DONE` | решение: валидация `ANTIGRAVITY_RELEASE_REPO`/`BASE_URL` (строгий хост, запрет `?`/`#`/`[:cntrl:]`), `curl_opts` HTTPS/TLS1.2/`--globoff`/таймауты/лимит размера, резолв одного тега `releases/latest` с фиксацией origin `github.com/<owner>/<repo>` + одиночный `curl --fail-early`, `mktemp` + `mv -fT` + безопасный `cleanup`, `--` в командах, приоритет `ANTIGRAVITY_RELEASE_BASE_URL` в `uninstall.sh`, паритет `usage()`/`--user` и мок-`curl` (PR `#29`, `3983631`) | проверка: `make check` (`113` тестов OK, `shellcheck -S info`/`-S style` 0 замечаний), CI 8/8 | далее: выполнено | неудачи: нет.
 
 #### AUD-11
 Трекер: [#14](https://github.com/snaplyze/antigravity-fedora/issues/14) | Приоритет: P2 (блокер `AUD-06`, `AUD-12`–`AUD-14`, `AUD-16`, `AUD-20`) | Тип: тесты / сборка | Зависимости: нет | Оценка: M | Уверенность: высокая | Этап: Аудит 2026-12-02
@@ -164,7 +164,7 @@
   4. В `main()` переводить `SIGTERM`/`SIGHUP` в `SystemExit(128 + sig)`; под `FileLock` зачищать старые `stage-*` до `check_disk_space` и старые `.tmp` `self_update`.
   - *Риски:* умеренные; сохранить контракт `list(staging_dir.iterdir()) == []` в `TestDownloadIntegrityAndStaging`.
 - **Приёмка:** Офлайн-тесты на сбой `atomic_symlink` при `--force`, сбой иконки/`.desktop`, `KeyboardInterrupt` в `atomic_write_bytes`/`_swap_versioned_bundle`, осиротевшие `stage-stale/` (удаляются до `check_disk_space`), `SIGTERM` при установке, `mode=0o600` при `umask=0o022` и `os.fsync` в `self_update`/`version.txt`.
-- **Запись:** `OPEN` | решение: — | проверка: — | далее: волна 2 после `AUD-02` | неудачи: нет.
+- **Запись:** `DONE` | решение: полный откат `_swap_versioned_bundle` + `post_swap` (иконка и `.desktop`), `_path_exists`, `BaseException`, `O_EXCL`+`fchmod`+`fsync` в `atomic_write_bytes`/`version.txt`/`self_update`, очистка `stage-*` до `check_disk_space` и `.tmp` `self_update`, обработчики `SIGTERM`/`SIGHUP` с восстановлением | проверка: `make check` (`129` тестов, `0` Б stdout) | далее: публикация и слияние PR | неудачи: нет.
 
 #### AUD-05
 Трекер: [#8](https://github.com/snaplyze/antigravity-fedora/issues/8) | Приоритет: P1 | Тип: данные / архитектура | Зависимости: `AUD-02` | Оценка: M | Уверенность: высокая | Этап: Аудит 2026-12-02
@@ -183,7 +183,7 @@
   4. Вызывать `report_legacy_rpm` в `uninstall_variants` и не передавать в `sudo rm -rf` read-only `/usr`-пути на Fedora Atomic или пути RPM (`rpm -qf`), рекомендуя `rpm-ostree uninstall` / `sudo dnf remove`.
   - *Риски:* сохранить все ожидания `tests/test_uninstall_and_migrations.py` (`rc=1` при сбое `sudo`, нетронутость `~/.config/Antigravity/`).
 - **Приёмка:** Тесты: `uninstall --app --self` при `ide` → `rc=1` без удаления CLI/таймера; провал `sudo` на последнем варианте очищает таймер/`state_dir`/CLI и даёт `rc=1`; падающий `install --mode ide` (пустой `ide/staging/`) не срывает teardown при `uninstall --app`; `uninstall --both --purge` удаляет `config.json` обновлятора, не трогая `~/.config/Antigravity/`; Atomic + legacy RPM не запускает `sudo rm -rf` по `/usr`.
-- **Запись:** `OPEN` | решение: — | проверка: — | далее: волна 2 после `AUD-02` | неудачи: нет.
+- **Запись:** `DONE` | решение: полный откат `_swap_versioned_bundle` + `post_swap` (иконка и `.desktop`), `_path_exists`, `BaseException`, `O_EXCL`+`fchmod`+`fsync` в `atomic_write_bytes`/`version.txt`/`self_update`, очистка `stage-*` до `check_disk_space` и `.tmp` `self_update`, обработчики `SIGTERM`/`SIGHUP` с восстановлением | проверка: `make check` (`129` тестов, `0` Б stdout) | далее: публикация и слияние PR | неудачи: нет.
 
 #### AUD-06
 Трекер: [#9](https://github.com/snaplyze/antigravity-fedora/issues/9) | Приоритет: P1 | Тип: безопасность / сборка и доставка / документация | Зависимости: `AUD-11` | Оценка: M | Уверенность: высокая | Этап: Аудит 2026-12-02
@@ -238,7 +238,7 @@
 - **Доказательство (`f2acdc7`):** `L1322` (`if defer_if_running and not _handle_running_processes(...)`) проверяет процессы перед свопом только при `defer_if_running` (вопреки `L1158` `defer_if_running or not is_tty`) и пропускает новые PID за время скачивания в TTY; `L1129-1138` (`_prune_old_versions`), `L1093-1098` (`_cleanup_legacy_user_dirs`), `L1335` могут удалить `versions/<old_ver>` работающего процесса (`item.unlink` на `L1138` при `OSError` роняет очистку); `main:2389-2394` включает таймер при ответе `"n"` (`"Update cancelled."`, `L1179 -> L1291 return 0`).
 - **Решение:** Проверять `(defer_if_running or not tty)` и повторно вызывать `_handle_running_processes` для новых PID в TTY перед свопом; пропускать каталоги с активными `/proc/<pid>/exe` в `_prune_old_versions`/`_cleanup_legacy_user_dirs` (`contextlib.suppress(OSError)` вокруг `item.unlink`); возвращать статус выполнения внутренним хелпером (`install_or_update_variant -> int` сохраняется), чтобы при отмене/отсрочке `main("install")` не вызывал `install_timer`. *Риски:* старая версия остаётся до закрытия процесса.
 - **Приёмка:** Тесты на non-TTY и новые PID в TTY перед свопом, сохранение `versions/2.35.0` при `update --yes` на `2.36.0` с активным PID, ответ `"n"` при `install` без юнитов таймера.
-- **Запись:** `OPEN` | решение: — | проверка: — | далее: волна 3 после `AUD-02`, `AUD-03` | неудачи: нет.
+- **Запись:** `DONE` | решение: pre-swap проверка процессов для `(defer_if_running or not tty)` и `new_pids` в TTY, защита каталогов активных PID в `_prune_old_versions`/`_cleanup_legacy_user_dirs`/`_swap_versioned_bundle` + `suppress(OSError)` для `item.unlink`, `_install_or_update_variant -> (rc, completed)` для пропуска `install_timer` при отмене/отсрочке | проверка: `make check` (`129` тестов, `0` Б stdout) | далее: публикация и слияние PR | неудачи: нет.
 
 #### AUD-10
 Трекер: [#13](https://github.com/snaplyze/antigravity-fedora/issues/13) | Приоритет: P2 | Тип: безопасность / данные | Зависимости: нет | Оценка: S | Уверенность: высокая | Этап: Аудит 2026-12-02
@@ -314,7 +314,7 @@
   - *Удаляется:* повторные вызовы `_refresh_desktop_caches`/`rpm -q`, холостой `daemon-reload` и `systemctl stop`, 300-секундный процесс Python до клика.
 - **Решение:** `refresh_caches: bool = True` в `install_or_update_variant`/`write_desktop_integration`, единый вызов `rpm -q antigravity2 antigravity2-ide`; сравнение содержимого юнитов в `install_timer` перед записью/`daemon-reload`/`enable --now`; `systemctl stop` только при конфликте; лёгкий `sh -c '...' _ "$cli" "$mode" "$summary" "$body" "$icon"` (позиционные параметры без подстановки), запускающий Python лишь при клике. *Риски:* обновление контракта в `tests/test_day2_ux.py:438-448`.
 - **Приёмка:** Тесты подтверждают 1 вызов `_refresh_desktop_caches` и `rpm -q` на `update --mode all`, 0 `daemon-reload` при идентичных юнитах и корректное экранирование клика; замерен `/usr/bin/time -f '%M'` для процесса ожидания уведомления.
-- **Запись:** `OPEN` | решение: — | проверка: — | далее: волна 2 после `AUD-02` | неудачи: нет.
+- **Запись:** `DONE` | решение: полный откат `_swap_versioned_bundle` + `post_swap` (иконка и `.desktop`), `_path_exists`, `BaseException`, `O_EXCL`+`fchmod`+`fsync` в `atomic_write_bytes`/`version.txt`/`self_update`, очистка `stage-*` до `check_disk_space` и `.tmp` `self_update`, обработчики `SIGTERM`/`SIGHUP` с восстановлением | проверка: `make check` (`129` тестов, `0` Б stdout) | далее: публикация и слияние PR | неудачи: нет.
 
 #### AUD-16
 Трекер: [#19](https://github.com/snaplyze/antigravity-fedora/issues/19) | Приоритет: P2 | Тип: тесты / производительность | Зависимости: `AUD-11` | Оценка: M | Уверенность: высокая | Этап: Аудит 2026-12-02

@@ -431,6 +431,59 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         self.assertTrue(self.paths.cli_bin_path.is_file())
         self.assertIn(str(self.paths.cli_bin_path), out.getvalue())
 
+    def test_uninstall_last_variant_removes_state_dir_via_file_lock_exit(self) -> None:
+        self._seed_variant("app")
+        cli.save_state(self.paths, {"last_notified": {"app": "2.36.0"}})
+
+        observed_exit: list[tuple[bool, bool, bool]] = []
+        real_exit = cli.FileLock.__exit__
+
+        def spy_exit(lock_self, exc_type, exc, tb):
+            # Inside __exit__ before releasing lock: state.json is already gone, update.lock still exists,
+            # and remove_on_exit is enabled so FileLock.__exit__ cleans update.lock and state_dir atomically.
+            observed_exit.append(
+                (
+                    lock_self.remove_on_exit,
+                    self.paths.notify_state_path.exists(),
+                    self.paths.lock_path.exists(),
+                )
+            )
+            return real_exit(lock_self, exc_type, exc, tb)
+
+        with mock.patch.object(cli.FileLock, "__exit__", spy_exit), mock.patch.object(
+            cli, "_refresh_desktop_caches"
+        ):
+            rc = cli.main(
+                ["uninstall", "--app", "--user"],
+                paths=self.paths,
+                is_tty=False,
+                out=io.StringIO(),
+                err=io.StringIO(),
+                env={},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed_exit, [(True, False, True)])
+        self.assertFalse(self.paths.lock_path.exists())
+        self.assertFalse(self.paths.state_dir.exists())
+
+        # Concurrent lock holder blocks uninstall cleanly without modifying files
+        self._seed_variant("app")
+        cli.save_state(self.paths, {"last_notified": {"app": "2.36.0"}})
+        err = io.StringIO()
+        with cli.FileLock(self.paths.lock_path):
+            rc_locked = cli.main(
+                ["uninstall", "--app", "--user"],
+                paths=self.paths,
+                is_tty=False,
+                out=io.StringIO(),
+                err=err,
+                env={},
+            )
+        self.assertEqual(rc_locked, 1)
+        self.assertIn("holds", err.getvalue())
+        self.assertTrue(self.paths.variant_root("app").is_dir())
+        self.assertTrue(self.paths.notify_state_path.is_file())
+
     def test_self_and_purge_flags_and_dry_run(self) -> None:
         for flag in ("--self", "--purge"):
             self._seed_variant("app")
@@ -689,6 +742,52 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         self.assertTrue(self.paths.icon_path("app").is_file())
         self.assertFalse(old_pixmap.exists())
         self.assertFalse(self.paths.pixmaps_dir.exists())
+        self.assertFalse(legacy_dir.exists())
+
+    def test_active_pid_in_legacy_user_dir_protects_it_from_cleanup(self) -> None:
+        legacy_dir = self.paths.legacy_user_dirs("app")[0]
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "version.txt").write_text("2.35.0\n", encoding="utf-8")
+        (legacy_dir / "antigravity").write_text("#!/bin/sh\n", encoding="utf-8")
+
+        pdir = self.proc_root / "606"
+        pdir.mkdir(parents=True)
+        os.symlink(f"{legacy_dir / 'antigravity'} (deleted)", pdir / "exe")
+
+        tarball = build_hub_tarball()
+        rel_json = json.dumps({"version": "2.36.0", "execution_id": "8"}).encode()
+        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-8/linux-x64/Antigravity.tar.gz"
+        urlopen, _ = make_router(
+            {
+                cli.HUB_RELEASES_URL: (rel_json, None),
+                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
+            }
+        )
+
+        out = io.StringIO()
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc = cli.install_or_update_variant(
+                "app",
+                self.paths,
+                assume_yes=True,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=True,
+                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
+                out=out,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
+        self.assertTrue(legacy_dir.is_dir())
+        self.assertIn(str(legacy_dir), out.getvalue())
+
+        # Once the process exits, legacy_dir is cleaned up normally
+        (pdir / "exe").unlink()
+        pdir.rmdir()
+        removed = cli._cleanup_legacy_user_dirs("app", self.paths)
+        self.assertEqual(removed, [legacy_dir])
         self.assertFalse(legacy_dir.exists())
 
     def test_up_to_date_legacy_user_migrates_pixmap_and_preserves_shared_for_other_variant(self) -> None:
