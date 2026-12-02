@@ -10,7 +10,7 @@ By participating, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 - Python 3.10 or newer.
 - `make`, `bash`, `shellcheck`, and the tools listed in the README.
-- `ruff` and `PyYAML` from `requirements-dev.txt`.
+- `ruff` and `PyYAML` from `requirements-dev.txt` (required for `make check`).
 
 ## Development setup
 
@@ -33,8 +33,9 @@ make check
 The individual commands are:
 
 ```bash
+python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py
 ruff check .
-shellcheck -S warning install.sh uninstall.sh
+shellcheck -S info install.sh uninstall.sh
 bash -n install.sh uninstall.sh
 python3 -m unittest discover -s tests -v
 ```

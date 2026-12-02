@@ -23,7 +23,7 @@
 
 | ID | Приор. | Волна | Тип | Зависимости | Оценка | Трекер | Статус | Суть |
 |---|---|---|---|---|---|---|---|---|
-| [`AUD-01`](#aud-01) | P1 | 1 | Сборка / Доки | — | S | [#4](https://github.com/snaplyze/antigravity-fedora/issues/4) | OPEN | Включить `antigravity-update` в `ruff`, `py_compile` в `Makefile`, `shellcheck -S info`, синхронизация док |
+| [`AUD-01`](#aud-01) | P1 | 1 | Сборка / Доки | — | S | [#4](https://github.com/snaplyze/antigravity-fedora/issues/4) | DONE | Включить `antigravity-update` в `ruff`, `py_compile` в `Makefile`, `shellcheck -S info`, синхронизация док |
 | [`AUD-02`](#aud-02) | P1 | 1 | Данные / Архитектура | — | S | [#5](https://github.com/snaplyze/antigravity-fedora/issues/5) | OPEN | Гонка `FileLock` при `_cleanup_state_dir`, `FileLock` в `timer`/`config`/установке таймера |
 | [`AUD-04`](#aud-04) | P1 | 1 | Данные / Архитектура | — | M | [#7](https://github.com/snaplyze/antigravity-fedora/issues/7) | OPEN | Сверка версий IDE в пути `url`, без `execution_id` для IDE, `version_key`, контракт `update --mode` |
 | [`AUD-07`](#aud-07) | P1 | 1 | Безопасность / Доставка | — | M | [#10](https://github.com/snaplyze/antigravity-fedora/issues/10) | OPEN | HTTPS-only, 1 тег + 1 `curl` в `install.sh`/`uninstall.sh`, `mktemp`, `BASE_URL` и `--help` |
@@ -64,7 +64,7 @@
   3. Вызывать `make lint`/`make test` из `ci.yml` и `release.yml` (или проверять эквивалентность тестами) и актуализировать `CONTRIBUTING.md:11-13,36-39`, `docs/RELEASING.md:26,44`, `AGENTS.md:8-12`.
   - *Риски:* минимальные (`antigravity-update` уже чист по `ruff`, шимы чисты по `shellcheck -S info`).
 - **Приёмка:** `ruff check --show-files .` включает `antigravity-update`; преднамеренный неиспользуемый импорт в `antigravity-update` и некавыченная переменная в `install.sh` проваливают `make lint`; `make check` и тесты `tests/test_workflows_and_smoke_test.py` проходят.
-- **Запись:** `OPEN` | решение: — | проверка: — | далее: взять в работу в волне 1 (P1) | неудачи: нет.
+- **Запись:** `DONE` | решение: `extend-include = ["antigravity-update"]` в `pyproject.toml`, `PYTHON ?= python3`, `compile`/`lint`/`test`/`check` и `shellcheck -S info` в `Makefile`, `make test`/`make lint`/`make check` в `ci.yml`/`release.yml`, синхронизированы `CONTRIBUTING.md`, `docs/RELEASING.md`, `AGENTS.md` и добавлены регрессионные тесты | проверка: `ruff check --show-files .`, негативный тест `F401`/`SC2086` во временном снимке, `make check` (`101` тест) | далее: публикация и слияние PR | неудачи: нет.
 
 #### AUD-02
 Трекер: [#5](https://github.com/snaplyze/antigravity-fedora/issues/5) | Приоритет: P1 | Тип: данные / архитектура | Зависимости: нет | Оценка: S | Уверенность: высокая | Этап: Аудит 2026-12-02
@@ -143,7 +143,7 @@
   4. В `test_read_only_workspace_guarantee` снимать дерево файлов без обязательного `.git` (или `skipIf` без `.git`), передавать `out=io.StringIO()`, `env={}`, `is_tty=False` в `test_core_updater.py`, перенести `_tmp.cleanup` на `addCleanup`, а в `_ShimTestCase` фильтровать только `~/.local/bin` (или копировать системные бинарники во временный `PATH`).
   - *Риски:* проверить совместимость импортов `tests/` на Python `3.10–3.14` через `unittest discover -s tests -v`.
 - **Приёмка:** Работают все 4 способа запуска для каждого из 5 файлов; отсутствие `PyYAML` не даёт ложный `OK`; `unittest discover -s tests` проходит внутри `git archive` без `.git` и с чистым `stdout`.
-- **Запись:** `DONE` | решение: `tests/__init__.py`, `tests/support.py`, семантические проверки `TestWorkflowDefinitions`, `TestRepoInvariants`, безусловный `import yaml`, прогон обоих шимов в `TestReleaseChecksumRoundTrip`, pure-Python снимок без `.git`, изоляция `out`/`env`/`is_tty`/`PATH` (`sysbin`) и `addCleanup` | проверка: `make check` (`99` тестов, `0` Б stdout), все формы `unittest`, снимок без `.git`, отказ без `PyYAML` | далее: публикация и слияние PR | неудачи: нет.
+- **Запись:** `DONE` | решение: `tests/__init__.py`, `tests/support.py`, семантические проверки `TestWorkflowDefinitions`, `TestRepoInvariants`, безусловный `import yaml`, прогон обоих шимов в `TestReleaseChecksumRoundTrip`, pure-Python снимок без `.git`, изоляция `out`/`env`/`is_tty`/`PATH` (`sysbin`) и `addCleanup` (PR `#27`, `d6b53b8`) | проверка: `make check` (`99` тестов, `0` Б stdout), все формы `unittest`, снимок без `.git`, отказ без `PyYAML`, CI 8/8 | далее: выполнено | неудачи: нет.
 
 #### AUD-03
 Трекер: [#6](https://github.com/snaplyze/antigravity-fedora/issues/6) | Приоритет: P1 | Тип: данные / архитектура / безопасность | Зависимости: `AUD-02` | Оценка: M | Уверенность: высокая | Этап: Аудит 2026-12-02
