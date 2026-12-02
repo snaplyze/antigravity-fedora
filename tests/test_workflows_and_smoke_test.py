@@ -53,16 +53,28 @@ else:
 RELEASE_WORKFLOW = WORKFLOWS_DIR / "release.yml"
 SMOKE_WORKFLOW = WORKFLOWS_DIR / "upstream-smoke-test.yml"
 CI_WORKFLOW = WORKFLOWS_DIR / "ci.yml"
+CODEQL_WORKFLOW = WORKFLOWS_DIR / "codeql.yml"
+ALL_WORKFLOWS = (CI_WORKFLOW, CODEQL_WORKFLOW, RELEASE_WORKFLOW, SMOKE_WORKFLOW)
+DEPENDABOT_CONFIG = REPO_ROOT / ".github" / "dependabot.yml"
+REQUIREMENTS_DEV = REPO_ROOT / "requirements-dev.txt"
+REQUIREMENTS_TEST = REPO_ROOT / "requirements-test.txt"
+REQUIREMENTS_LINT = REPO_ROOT / "requirements-lint.txt"
 
-_ACTION_REF_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[^\s@]+)$")
+_SHA_REF_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_HASH_RE = re.compile(r"^--hash=sha256:([0-9a-f]{64})$")
+_CONVENTIONAL_PREFIXES = frozenset({"feat", "fix", "docs", "test", "ci", "refactor", "chore"})
 _SNAPSHOT_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", ".ruff_cache"})
 
 
-def _load_workflow(path: Path) -> dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fh:
+def _load_yaml_mapping(path: Path) -> dict[str, Any]:
+    with open(path, encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
     assert isinstance(data, dict), f"{path} did not parse to a YAML mapping"
     return data
+
+
+def _load_workflow(path: Path) -> dict[str, Any]:
+    return _load_yaml_mapping(path)
 
 
 def _workflow_triggers(workflow: dict[str, Any]) -> dict[str, Any]:
@@ -74,15 +86,74 @@ def _workflow_triggers(workflow: dict[str, Any]) -> dict[str, Any]:
     return triggers
 
 
-def _uses_action(steps: list[dict[str, Any]], prefix: str) -> bool:
+def _steps_using_action(steps: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]]:
     marker = f"{prefix}@"
+    matched: list[dict[str, Any]] = []
     for step in steps:
         uses = step.get("uses")
         if isinstance(uses, str) and uses.startswith(marker):
             ref = uses[len(marker) :]
-            if _ACTION_REF_RE.fullmatch(ref):
-                return True
-    return False
+            if _SHA_REF_RE.fullmatch(ref):
+                matched.append(step)
+    return matched
+
+
+def _uses_action(steps: list[dict[str, Any]], prefix: str) -> bool:
+    return bool(_steps_using_action(steps, prefix))
+
+
+def _parse_requirements_file(path: Path) -> tuple[list[str], dict[str, tuple[str, list[str]]]]:
+    """Parse pip requirements with backslash continuations and --hash=sha256:... entries."""
+    logical_lines: list[str] = []
+    buf = ""
+    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if buf:
+            chunk = raw_line
+        else:
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            chunk = stripped
+        if "\\" in chunk:
+            after_backslash = chunk.rsplit("\\", 1)[1]
+            if after_backslash != "":
+                raise AssertionError(
+                    f"{path.name}:{lineno}: trailing characters after line continuation '\\': {raw_line!r}"
+                )
+            buf += chunk[:-1] + " "
+        else:
+            logical_lines.append((buf + chunk).strip())
+            buf = ""
+    if buf:
+        raise AssertionError(f"{path.name}: dangling trailing backslash")
+
+    includes: list[str] = []
+    packages: dict[str, tuple[str, list[str]]] = {}
+    for entry in logical_lines:
+        tokens = entry.split()
+        if not tokens:
+            continue
+        if tokens[0] in ("-r", "--requirement"):
+            if len(tokens) != 2:
+                raise AssertionError(f"{path.name}: malformed include directive: {entry!r}")
+            includes.append(tokens[1])
+            continue
+        pkg_spec = tokens[0]
+        if "==" not in pkg_spec:
+            raise AssertionError(f"{path.name}: requirement must use exact '==' pin: {entry!r}")
+        name, version = pkg_spec.split("==", 1)
+        if not name or not version:
+            raise AssertionError(f"{path.name}: invalid package pin: {entry!r}")
+        hashes: list[str] = []
+        for tok in tokens[1:]:
+            match = _SHA256_HASH_RE.fullmatch(tok)
+            if not match:
+                raise AssertionError(f"{path.name}: unexpected token {tok!r} in {entry!r}")
+            hashes.append(match.group(1))
+        if not hashes:
+            raise AssertionError(f"{path.name}: missing --hash=sha256:... for {pkg_spec!r}")
+        packages[name] = (version, hashes)
+    return includes, packages
 
 
 def _effective_job_permissions(
@@ -319,127 +390,206 @@ class TestRepoInvariants(unittest.TestCase):
                 f"{wf_path.name} must not downgrade shellcheck below info",
             )
 
+    def test_split_requirements_are_hash_pinned_and_referenced_by_dev(self) -> None:
+        test_includes, test_pkgs = _parse_requirements_file(REQUIREMENTS_TEST)
+        self.assertEqual(test_includes, [])
+        self.assertEqual(set(test_pkgs), {"PyYAML"})
+        self.assertNotIn("ruff", test_pkgs)
+        self.assertGreaterEqual(len(test_pkgs["PyYAML"][1]), 10)
+
+        lint_includes, lint_pkgs = _parse_requirements_file(REQUIREMENTS_LINT)
+        self.assertEqual(lint_includes, [])
+        self.assertEqual(set(lint_pkgs), {"ruff"})
+        self.assertNotIn("PyYAML", lint_pkgs)
+        self.assertGreaterEqual(len(lint_pkgs["ruff"][1]), 5)
+
+        dev_includes, dev_pkgs = _parse_requirements_file(REQUIREMENTS_DEV)
+        self.assertEqual(dev_pkgs, {})
+        self.assertEqual(set(dev_includes), {"requirements-test.txt", "requirements-lint.txt"})
+
+    def test_docs_reference_release_asset_install_sh(self) -> None:
+        release_install_url = (
+            "https://github.com/snaplyze/antigravity-fedora/releases/latest/download/install.sh"
+        )
+        for rel_path in ("README.md", "docs/RELEASING.md"):
+            text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            with self.subTest(doc=rel_path):
+                self.assertIn(release_install_url, text)
+                self.assertNotIn("raw.githubusercontent.com/snaplyze/antigravity-fedora/main/install.sh", text)
+
 
 class TestWorkflowDefinitions(unittest.TestCase):
+    def test_all_workflows_enforce_supply_chain_hardening(self) -> None:
+        actual_workflows = tuple(
+            sorted((*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.yaml")))
+        )
+        self.assertEqual(set(actual_workflows), set(ALL_WORKFLOWS))
+
+        for wf_path in ALL_WORKFLOWS:
+            wf = _load_workflow(wf_path)
+            with self.subTest(workflow=wf_path.name):
+                self.assertEqual(
+                    wf.get("permissions"),
+                    {},
+                    f"{wf_path.name} must declare empty top-level permissions: {{}}",
+                )
+                jobs = wf.get("jobs")
+                self.assertIsInstance(jobs, dict)
+                self.assertTrue(jobs)
+                for job_name, job in jobs.items():
+                    self.assertIsInstance(
+                        job.get("permissions"),
+                        dict,
+                        f"{wf_path.name}:{job_name} must declare explicit job-level permissions",
+                    )
+                    for step in job.get("steps", []):
+                        uses = step.get("uses")
+                        if isinstance(uses, str):
+                            self.assertIn("@", uses, f"{wf_path.name}:{job_name}: {uses!r}")
+                            action, ref = uses.rsplit("@", 1)
+                            self.assertRegex(
+                                ref,
+                                _SHA_REF_RE,
+                                f"{wf_path.name}:{job_name}: action {uses!r} must be pinned to a 40-hex commit SHA",
+                            )
+                            if action == "actions/checkout":
+                                step_with = step.get("with") or {}
+                                self.assertIs(
+                                    step_with.get("persist-credentials"),
+                                    False,
+                                    f"{wf_path.name}:{job_name}: actions/checkout must set persist-credentials: false",
+                                )
+                        run_script = step.get("run")
+                        if isinstance(run_script, str):
+                            self.assertNotIn(
+                                "${{",
+                                run_script,
+                                f"{wf_path.name}:{job_name}: pass expressions via env:, never directly in run:",
+                            )
+
     def test_release_workflow_structure_and_permissions(self) -> None:
         wf = _load_workflow(RELEASE_WORKFLOW)
         triggers = _workflow_triggers(wf)
 
         tags = triggers.get("push", {}).get("tags", [])
-        self.assertIn("v*.*.*", tags)
-
-        concurrency = wf.get("concurrency")
-        self.assertIsInstance(concurrency, dict)
-        self.assertIn("release", str(concurrency.get("group", "")))
-        self.assertIs(concurrency.get("cancel-in-progress"), False)
+        self.assertIn("v[0-9]+.[0-9]+.[0-9]+", tags)
+        self.assertEqual(wf.get("permissions"), {})
 
         jobs = wf.get("jobs")
         self.assertIsInstance(jobs, dict)
-        self.assertTrue(jobs)
+        self.assertEqual(set(jobs), {"verify", "publish"})
 
-        has_contents_write = False
-        all_steps: list[dict[str, Any]] = []
-        publish_matches: list[tuple[str, dict[str, Any], int, dict[str, Any]]] = []
+        verify_job = jobs["verify"]
+        self.assertEqual(_effective_job_permissions(wf, verify_job), {"contents": "read"})
+        self.assertEqual(verify_job.get("runs-on"), "ubuntu-latest")
+        verify_timeout = verify_job.get("timeout-minutes")
+        self.assertIsInstance(verify_timeout, int)
+        self.assertNotIsInstance(verify_timeout, bool)
+        self.assertGreater(verify_timeout, 0)
+        self.assertLessEqual(verify_timeout, 10)
 
-        for job_name, job in jobs.items():
-            perms = _effective_job_permissions(wf, job)
-            self.assertIsNotNone(perms, f"Job {job_name!r} lacks explicit permissions mapping")
-            assert perms is not None
-            for scope, level in perms.items():
-                self.assertIn(level, {"read", "write", "none"}, f"{job_name}: {scope}={level}")
-                if level == "write":
-                    self.assertEqual(
-                        scope,
-                        "contents",
-                        f"Unexpected write permission {scope!r} on release job {job_name!r}",
-                    )
-            if perms.get("contents") == "write":
-                has_contents_write = True
+        python_versions = {str(v) for v in verify_job["strategy"]["matrix"]["python-version"]}
+        self.assertTrue({"3.10", "3.11", "3.12", "3.13", "3.14"}.issubset(python_versions))
 
-            self.assertEqual(job.get("runs-on"), "ubuntu-latest", job_name)
-            timeout = job.get("timeout-minutes")
-            self.assertIsInstance(timeout, int, job_name)
-            self.assertNotIsInstance(timeout, bool, job_name)
-            self.assertGreater(timeout, 0, job_name)
-            self.assertLessEqual(timeout, 10, job_name)
+        verify_steps = verify_job["steps"]
+        verify_checkouts = _steps_using_action(verify_steps, "actions/checkout")
+        self.assertEqual(len(verify_checkouts), 1)
+        self.assertEqual((verify_checkouts[0].get("with") or {}).get("fetch-depth"), 0)
 
-            steps = job.get("steps", [])
-            all_steps.extend(steps)
-            for idx, step in enumerate(steps):
-                run_clean = _non_comment_lines(step.get("run") or "")
-                if "gh release create" in run_clean:
-                    publish_matches.append((job_name, job, idx, step))
+        verify_pythons = _steps_using_action(verify_steps, "actions/setup-python")
+        self.assertEqual(len(verify_pythons), 1)
+        verify_py_with = verify_pythons[0].get("with") or {}
+        self.assertEqual(verify_py_with.get("cache"), "pip")
+        verify_cache_paths = str(verify_py_with.get("cache-dependency-path", ""))
+        self.assertIn("requirements-test.txt", verify_cache_paths)
+        self.assertIn("requirements-lint.txt", verify_cache_paths)
 
-        self.assertTrue(has_contents_write, "At least one release job must have contents: write")
-        self.assertTrue(_uses_action(all_steps, "actions/checkout"))
-        self.assertTrue(_uses_action(all_steps, "actions/setup-python"))
-
-        all_runs = _non_comment_lines(
-            "\n".join(step["run"] for step in all_steps if isinstance(step.get("run"), str))
+        verify_runs = _non_comment_lines(
+            "\n".join(step["run"] for step in verify_steps if isinstance(step.get("run"), str))
         )
-        self.assertIn("VERSION", all_runs)
+        self.assertRegex(verify_runs, r"\bpip\s+install\b[^\n]*--require-hashes[^\n]*-r\s+requirements-dev\.txt\b")
+        self.assertIn("VERSION", verify_runs)
+        self.assertIn("GITHUB_REF_NAME", verify_runs)
+        self.assertRegex(
+            verify_runs,
+            r"\^v(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\$",
+            "Release verify job must strictly validate vX.Y.Z tag format",
+        )
+        self.assertRegex(verify_runs, r"\bgit\s+merge-base\s+--is-ancestor\b[^\n]*\borigin/main\b")
+        self.assertIn("CHANGELOG.md", verify_runs)
+        self.assertRegex(verify_runs, r"\[0-9\]\{\{?4\}\}?-\[0-9\]\{\{?2\}\}?-\[0-9\]\{\{?2\}\}?")
         self.assertTrue(
-            "GITHUB_REF_NAME" in all_runs or "github.ref_name" in all_runs,
-            "Release workflow must validate the pushed git tag against VERSION",
+            _has_lint_suite(verify_runs) and _has_test_suite(verify_runs),
+            "Release verify job must run pre-release lint and test checks",
         )
         self.assertRegex(
-            all_runs,
-            r"\^v(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\$",
-            "Release workflow must strictly validate vX.Y.Z tag format",
+            verify_runs,
+            r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*\binstall\.sh\b[^\n]*>\s*SHA256SUMS\b",
         )
-        self.assertTrue(
-            _has_lint_suite(all_runs) and _has_test_suite(all_runs),
-            "Release workflow must run pre-release lint and test checks",
-        )
-        self.assertRegex(all_runs, r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*>\s*SHA256SUMS\b")
-        self.assertRegex(all_runs, r"\bsha256sum\s+-c\s+--strict\s+SHA256SUMS\b")
+        self.assertRegex(verify_runs, r"\bsha256sum\s+-c\s+--strict\s+SHA256SUMS\b")
 
+        pub_job = jobs["publish"]
+        self.assertIn("verify", _job_transitive_needs(jobs, "publish"))
+        self.assertEqual(_effective_job_permissions(wf, pub_job), {"contents": "write"})
+        self.assertEqual(pub_job.get("runs-on"), "ubuntu-latest")
+        pub_timeout = pub_job.get("timeout-minutes")
+        self.assertIsInstance(pub_timeout, int)
+        self.assertNotIsInstance(pub_timeout, bool)
+        self.assertGreater(pub_timeout, 0)
+        self.assertLessEqual(pub_timeout, 10)
+
+        pub_concurrency = pub_job.get("concurrency")
+        self.assertIsInstance(pub_concurrency, dict)
+        self.assertIn("release", str(pub_concurrency.get("group", "")))
+        self.assertNotIn("github.ref", str(pub_concurrency.get("group", "")))
+        self.assertIs(pub_concurrency.get("cancel-in-progress"), False)
+
+        pub_steps = pub_job["steps"]
+        self.assertTrue(_uses_action(pub_steps, "actions/checkout"))
+        publish_matches = [
+            (idx, step)
+            for idx, step in enumerate(pub_steps)
+            if "gh release create" in _non_comment_lines(step.get("run") or "")
+        ]
         self.assertEqual(len(publish_matches), 1, "Expected a single gh release create step")
-        pub_job_name, pub_job, pub_step_idx, publish_step = publish_matches[0]
-        pub_perms = _effective_job_permissions(wf, pub_job)
-        assert pub_perms is not None
-        self.assertEqual(pub_perms.get("contents"), "write", pub_job_name)
+        pub_step_idx, publish_step = publish_matches[0]
         pub_env = _effective_step_env(wf, pub_job, publish_step)
         self.assertEqual(pub_env.get("GH_TOKEN"), "${{ secrets.GITHUB_TOKEN }}")
-        pub_run = _non_comment_lines(publish_step["run"])
-        self.assertIn("--verify-tag", pub_run)
-        self.assertIn("dist/antigravity-update", pub_run)
-        self.assertIn("dist/SHA256SUMS", pub_run)
+        self.assertEqual(pub_env.get("TAG"), "${{ github.ref_name }}")
 
-        needed_jobs = _job_transitive_needs(jobs, pub_job_name)
-        prior_runs = "\n".join(
+        pub_prior_runs = "\n".join(
             _non_comment_lines(step["run"])
-            for dep_name in needed_jobs
-            for step in jobs[dep_name].get("steps", [])
-            if isinstance(step.get("run"), str)
-        ) + "\n" + "\n".join(
-            _non_comment_lines(step["run"])
-            for step in pub_job.get("steps", [])[:pub_step_idx]
+            for step in pub_steps[:pub_step_idx]
             if isinstance(step.get("run"), str)
         )
-        self.assertTrue(
-            _has_lint_suite(prior_runs) and _has_test_suite(prior_runs),
-            "Pre-release checks must run before gh release create",
-        )
-        self.assertIn("VERSION", prior_runs)
-        self.assertTrue(
-            "GITHUB_REF_NAME" in prior_runs or "github.ref_name" in prior_runs,
-            "Tag vs VERSION validation must run before gh release create",
+        self.assertRegex(
+            pub_prior_runs,
+            r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*\binstall\.sh\b[^\n]*>\s*SHA256SUMS\b",
+            "SHA256SUMS for antigravity-update and install.sh must be generated before gh release create",
         )
         self.assertRegex(
-            prior_runs,
-            r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*>\s*SHA256SUMS\b",
-            "SHA256SUMS must be generated before gh release create",
-        )
-        self.assertRegex(
-            prior_runs,
+            pub_prior_runs,
             r"\bsha256sum\s+-c\s+--strict\s+SHA256SUMS\b",
             "SHA256SUMS must be verified before gh release create",
         )
-        self.assertRegex(
-            prior_runs,
-            r"\^v(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\$",
-            "Tag format validation must run before gh release create",
+
+        pub_run = _non_comment_lines(publish_step["run"])
+        self.assertIn("--draft", pub_run)
+        self.assertIn("--verify-tag", pub_run)
+        self.assertIn("dist/antigravity-update", pub_run)
+        self.assertIn("dist/install.sh", pub_run)
+        self.assertIn("dist/SHA256SUMS", pub_run)
+        self.assertIn("gh release view", pub_run)
+        self.assertRegex(pub_run, r"\bgh\s+release\s+edit\b[^\n]*--draft=false[^\n]*--latest\b")
+        self.assertLess(
+            pub_run.index("gh release create"),
+            pub_run.index("gh release view"),
+            "Draft release assets must be verified after gh release create",
+        )
+        self.assertLess(
+            pub_run.index("gh release view"),
+            pub_run.index("gh release edit"),
+            "Draft release must be promoted only after asset verification",
         )
 
     def test_upstream_smoke_test_workflow_structure_and_permissions(self) -> None:
@@ -458,10 +608,14 @@ class TestWorkflowDefinitions(unittest.TestCase):
 
         concurrency = wf.get("concurrency")
         self.assertIsInstance(concurrency, dict)
-        self.assertIn("upstream-smoke-test", str(concurrency.get("group", "")))
-        self.assertIsInstance(concurrency.get("cancel-in-progress"), bool)
+        group = str(concurrency.get("group", ""))
+        self.assertIn("upstream-smoke-test", group)
+        self.assertIn("github.event_name", group)
+        self.assertIn("resolve_only", group)
+        self.assertIs(concurrency.get("cancel-in-progress"), False)
 
-        job = wf["jobs"]["smoke-test"]
+        jobs = wf["jobs"]
+        job = jobs["smoke-test"]
         self.assertEqual(_effective_job_permissions(wf, job), {"contents": "read"})
         self.assertEqual(job.get("runs-on"), "ubuntu-latest")
         timeout = job.get("timeout-minutes")
@@ -472,6 +626,7 @@ class TestWorkflowDefinitions(unittest.TestCase):
 
         steps = job["steps"]
         self.assertTrue(_uses_action(steps, "actions/checkout"))
+        self.assertTrue(_uses_action(steps, "actions/setup-python"))
         smoke_steps = [
             step
             for step in steps
@@ -483,6 +638,52 @@ class TestWorkflowDefinitions(unittest.TestCase):
         self.assertEqual(smoke_env.get("RESOLVE_ONLY"), "${{ inputs.resolve_only }}")
         self.assertIn("--resolve-only", _non_comment_lines(smoke_step["run"]))
 
+        summary_steps = [
+            step
+            for step in steps
+            if "GITHUB_STEP_SUMMARY" in _non_comment_lines(step.get("run") or "")
+        ]
+        self.assertEqual(len(summary_steps), 1, "smoke-test job must write to GITHUB_STEP_SUMMARY")
+        self.assertIn("always()", str(summary_steps[0].get("if", "")))
+
+        alert_jobs = [
+            (name, cfg)
+            for name, cfg in jobs.items()
+            if name != "smoke-test" and "smoke-test" in _job_transitive_needs(jobs, name)
+        ]
+        self.assertEqual(len(alert_jobs), 1, "Expected a scheduled failure/recovery alert job")
+        alert_name, alert_job = alert_jobs[0]
+        self.assertEqual(_effective_job_permissions(wf, alert_job), {"issues": "write"}, alert_name)
+        self.assertEqual(alert_job.get("runs-on"), "ubuntu-latest", alert_name)
+        alert_timeout = alert_job.get("timeout-minutes")
+        self.assertIsInstance(alert_timeout, int, alert_name)
+        self.assertNotIsInstance(alert_timeout, bool, alert_name)
+        self.assertGreater(alert_timeout, 0, alert_name)
+        self.assertLessEqual(alert_timeout, 15, alert_name)
+
+        alert_if = str(alert_job.get("if", ""))
+        self.assertIn("always()", alert_if)
+        self.assertIn("github.event_name == 'schedule'", alert_if)
+        self.assertIn("failure", alert_if)
+        self.assertIn("success", alert_if)
+
+        alert_steps = alert_job["steps"]
+        self.assertTrue(alert_steps)
+        alert_env = _effective_step_env(wf, alert_job, alert_steps[0])
+        self.assertIn(
+            alert_env.get("GH_TOKEN"),
+            {"${{ github.token }}", "${{ secrets.GITHUB_TOKEN }}"},
+        )
+        self.assertEqual(alert_env.get("GH_REPO"), "${{ github.repository }}")
+        self.assertEqual(alert_env.get("SMOKE_RESULT"), "${{ needs.smoke-test.result }}")
+        alert_runs = _non_comment_lines(
+            "\n".join(step["run"] for step in alert_steps if isinstance(step.get("run"), str))
+        )
+        self.assertIn("upstream-breakage", alert_runs)
+        self.assertIn("gh issue create", alert_runs)
+        self.assertIn("gh issue comment", alert_runs)
+        self.assertIn("gh issue close", alert_runs)
+
     def test_ci_workflow_runs_tests_and_lint(self) -> None:
         wf = _load_workflow(CI_WORKFLOW)
         triggers = _workflow_triggers(wf)
@@ -492,11 +693,10 @@ class TestWorkflowDefinitions(unittest.TestCase):
 
         concurrency = wf.get("concurrency")
         self.assertIsInstance(concurrency, dict)
+        self.assertIn("github.ref", str(concurrency.get("group", "")))
         cancel = concurrency.get("cancel-in-progress")
-        self.assertTrue(
-            cancel is True or (isinstance(cancel, str) and "pull_request" in cancel),
-            f"Unexpected CI concurrency cancel-in-progress: {cancel!r}",
-        )
+        self.assertIsInstance(cancel, str, "CI must only cancel in-progress runs for pull requests")
+        self.assertIn("github.event_name == 'pull_request'", cancel)
 
         jobs = wf["jobs"]
         for job_name, job in jobs.items():
@@ -512,25 +712,150 @@ class TestWorkflowDefinitions(unittest.TestCase):
         python_versions = {str(v) for v in test_job["strategy"]["matrix"]["python-version"]}
         self.assertTrue({"3.10", "3.11", "3.12", "3.13", "3.14"}.issubset(python_versions))
         self.assertTrue(_uses_action(test_job["steps"], "actions/checkout"))
-        self.assertTrue(_uses_action(test_job["steps"], "actions/setup-python"))
-        test_scripts = "\n".join(
-            step["run"] for step in test_job["steps"] if isinstance(step.get("run"), str)
+        test_pythons = _steps_using_action(test_job["steps"], "actions/setup-python")
+        self.assertEqual(len(test_pythons), 1)
+        test_py_with = test_pythons[0].get("with") or {}
+        self.assertEqual(test_py_with.get("cache"), "pip")
+        self.assertEqual(test_py_with.get("cache-dependency-path"), "requirements-test.txt")
+        test_scripts = _non_comment_lines(
+            "\n".join(step["run"] for step in test_job["steps"] if isinstance(step.get("run"), str))
         )
+        self.assertRegex(
+            test_scripts,
+            r"\bpip\s+install\b[^\n]*--require-hashes[^\n]*-r\s+requirements-test\.txt\b",
+        )
+        self.assertNotIn("requirements-dev.txt", test_scripts)
+        self.assertNotIn("requirements-lint.txt", test_scripts)
+        self.assertNotIn("ruff", test_scripts)
         self.assertTrue(_has_test_suite(test_scripts), "CI test job must run test suite")
 
         lint_job = jobs["lint"]
         self.assertTrue(_uses_action(lint_job["steps"], "actions/checkout"))
-        self.assertTrue(_uses_action(lint_job["steps"], "actions/setup-python"))
-        lint_scripts = "\n".join(
-            step["run"] for step in lint_job["steps"] if isinstance(step.get("run"), str)
+        lint_pythons = _steps_using_action(lint_job["steps"], "actions/setup-python")
+        self.assertEqual(len(lint_pythons), 1)
+        lint_py_with = lint_pythons[0].get("with") or {}
+        self.assertEqual(lint_py_with.get("cache"), "pip")
+        self.assertEqual(lint_py_with.get("cache-dependency-path"), "requirements-lint.txt")
+        lint_scripts = _non_comment_lines(
+            "\n".join(step["run"] for step in lint_job["steps"] if isinstance(step.get("run"), str))
         )
+        self.assertRegex(
+            lint_scripts,
+            r"\bpip\s+install\b[^\n]*--require-hashes[^\n]*-r\s+requirements-lint\.txt\b",
+        )
+        self.assertNotIn("requirements-dev.txt", lint_scripts)
+        self.assertNotIn("requirements-test.txt", lint_scripts)
+        self.assertNotIn("PyYAML", lint_scripts)
         self.assertTrue(_has_lint_suite(lint_scripts), "CI lint job must run lint suite")
+
+    def test_codeql_workflow_structure_and_permissions(self) -> None:
+        wf = _load_workflow(CODEQL_WORKFLOW)
+        triggers = _workflow_triggers(wf)
+
+        self.assertIn("push", triggers)
+        self.assertIn("pull_request", triggers)
+        schedule = triggers.get("schedule")
+        self.assertIsInstance(schedule, list)
+        self.assertTrue(
+            any(isinstance(entry, dict) and bool(entry.get("cron")) for entry in schedule),
+            "CodeQL workflow must define a cron schedule",
+        )
+
+        self.assertEqual(wf.get("permissions"), {})
+        concurrency = wf.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        group = str(concurrency.get("group", ""))
+        self.assertIn("github.event_name", group)
+        self.assertIn("github.ref", group)
+        cancel = concurrency.get("cancel-in-progress")
+        self.assertIsInstance(cancel, str, "CodeQL must only cancel in-progress runs for pull requests")
+        self.assertIn("github.event_name == 'pull_request'", cancel)
+
+        job = wf["jobs"]["analyze"]
+        self.assertEqual(
+            _effective_job_permissions(wf, job),
+            {"actions": "read", "contents": "read", "security-events": "write"},
+        )
+        self.assertEqual(job.get("runs-on"), "ubuntu-latest")
+        timeout = job.get("timeout-minutes")
+        self.assertIsInstance(timeout, int)
+        self.assertNotIsInstance(timeout, bool)
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 15)
+
+        steps = job["steps"]
+        self.assertTrue(_uses_action(steps, "actions/checkout"))
+        init_steps = _steps_using_action(steps, "github/codeql-action/init")
+        self.assertEqual(len(init_steps), 1)
+        analyze_steps = _steps_using_action(steps, "github/codeql-action/analyze")
+        self.assertEqual(len(analyze_steps), 1)
+
+        matrix_langs = {
+            str(lang)
+            for lang in (job.get("strategy", {}).get("matrix", {}).get("language") or [])
+        }
+        init_langs = str((init_steps[0].get("with") or {}).get("languages", ""))
+        if matrix_langs:
+            self.assertTrue({"python", "actions"}.issubset(matrix_langs))
+            self.assertIn("matrix.language", init_langs)
+            if len(matrix_langs) > 1:
+                analyze_category = str((analyze_steps[0].get("with") or {}).get("category", ""))
+                self.assertIn(
+                    "matrix.language",
+                    analyze_category,
+                    "Multi-language CodeQL matrix must set a distinct SARIF category per language",
+                )
+        else:
+            self.assertIn("python", init_langs)
+            self.assertIn("actions", init_langs)
+
+    def test_dependabot_configuration(self) -> None:
+        cfg = _load_yaml_mapping(DEPENDABOT_CONFIG)
+        self.assertEqual(cfg.get("version"), 2)
+        updates = cfg.get("updates")
+        self.assertIsInstance(updates, list)
+
+        by_ecosystem = {
+            entry["package-ecosystem"]: entry
+            for entry in updates
+            if isinstance(entry, dict) and "package-ecosystem" in entry
+        }
+        self.assertTrue({"github-actions", "pip"}.issubset(by_ecosystem))
+
+        for eco in ("github-actions", "pip"):
+            entry = by_ecosystem[eco]
+            with self.subTest(ecosystem=eco):
+                commit_msg = entry.get("commit-message")
+                self.assertIsInstance(commit_msg, dict)
+                self.assertIn(commit_msg.get("prefix"), _CONVENTIONAL_PREFIXES)
+                self.assertEqual(commit_msg.get("prefix"), "chore")
+                self.assertEqual(commit_msg.get("include"), "scope")
+
+                cooldown = entry.get("cooldown")
+                self.assertIsInstance(cooldown, dict)
+                default_days = cooldown.get("default-days")
+                self.assertIsInstance(default_days, int)
+                self.assertNotIsInstance(default_days, bool)
+                self.assertGreaterEqual(default_days, 7)
+
+                groups = entry.get("groups")
+                self.assertIsInstance(groups, dict)
+                self.assertTrue(groups)
+                all_update_types: set[str] = set()
+                for group_cfg in groups.values():
+                    self.assertIsInstance(group_cfg, dict)
+                    all_update_types.update(group_cfg.get("update-types") or [])
+                self.assertTrue({"minor", "patch"}.issubset(all_update_types))
 
 
 class TestReleaseChecksumRoundTrip(ShimTestCase):
     def _generate_sha256sums(self, dist: Path) -> str:
+        staged_install = dist / "install.sh"
+        if not staged_install.exists():
+            shutil.copy2(INSTALL_SH, staged_install)
+            os.chmod(staged_install, 0o755)
         gen = subprocess.run(
-            ["sha256sum", "antigravity-update"],
+            ["sha256sum", "antigravity-update", "install.sh"],
             cwd=dist,
             capture_output=True,
             text=True,
@@ -555,7 +880,8 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
         return dest
 
     def test_sha256sums_matches_cli_and_parser(self) -> None:
-        expected_digest = hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest()
+        expected_cli_digest = hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest()
+        expected_install_digest = hashlib.sha256(INSTALL_SH.read_bytes()).hexdigest()
 
         dist = self.root / "dist-real"
         dist.mkdir()
@@ -564,8 +890,8 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
         os.chmod(staged_cli, 0o755)
 
         generated = self._generate_sha256sums(dist)
-        parsed = cli.parse_sha256sums(generated, "antigravity-update")
-        self.assertEqual(parsed, expected_digest)
+        self.assertEqual(cli.parse_sha256sums(generated, "antigravity-update"), expected_cli_digest)
+        self.assertEqual(cli.parse_sha256sums(generated, "install.sh"), expected_install_digest)
 
     def test_install_and_uninstall_shims_accept_generated_sha256sums(self) -> None:
         dist = self.root / "dist-stub"
@@ -605,8 +931,14 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
         dist.mkdir()
         write_stub_cli(dist / "antigravity-update", "should-not-run")
         generated = self._generate_sha256sums(dist)
-        flipped = "1" if generated[0] != "1" else "0"
-        (dist / "SHA256SUMS").write_text(flipped + generated[1:], encoding="utf-8")
+        corrupted_lines: list[str] = []
+        for line in generated.splitlines():
+            if line.endswith("  antigravity-update"):
+                flipped = "1" if line[0] != "1" else "0"
+                corrupted_lines.append(flipped + line[1:])
+            else:
+                corrupted_lines.append(line)
+        (dist / "SHA256SUMS").write_text("\n".join(corrupted_lines) + "\n", encoding="utf-8")
         self.install_mock_curl(dist)
 
         env = {"ANTIGRAVITY_RELEASE_BASE_URL": "https://releases.example.test/v1.2.3"}

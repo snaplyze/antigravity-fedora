@@ -31,7 +31,7 @@ Unofficial installer and updater for **Antigravity 2.0** and **Antigravity IDE**
 ## Install
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/snaplyze/antigravity-fedora/main/install.sh)
+bash <(curl -fsSL https://github.com/snaplyze/antigravity-fedora/releases/latest/download/install.sh)
 ```
 
 Or from a local clone:
@@ -153,7 +153,7 @@ git clone https://github.com/snaplyze/antigravity-fedora.git
 cd antigravity-fedora
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install -r requirements-dev.txt
+python3 -m pip install --require-hashes -r requirements-dev.txt
 make check
 ```
 

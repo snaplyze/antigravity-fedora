@@ -3,45 +3,63 @@ name: Release
 on:
   push:
     tags:
-      - 'v*.*.*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
-permissions:
-  contents: write
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
-  release:
+  verify:
+    name: Verify (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements-test.txt
+            requirements-lint.txt
 
       - name: Install development tools
-        run: python3 -m pip install -r requirements-dev.txt
+        run: python -m pip install --require-hashes -r requirements-dev.txt
 
-      - name: Validate tag and CLI version
+      - name: Validate tag, ancestry, CLI version, and changelog
         run: |
           tag="${GITHUB_REF_NAME}"
           if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $tag (expected vX.Y.Z)" >&2
             exit 1
           fi
-          python3 - "$tag" <<'PY'
+          if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+            git fetch --no-tags origin main
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "Release commit ${GITHUB_SHA} is not an ancestor of refs/remotes/origin/main" >&2
+            exit 1
+          fi
+          python - "$tag" <<'PY'
           import importlib.machinery
           import importlib.util
+          import re
           import sys
+          from pathlib import Path
 
           tag = sys.argv[1]
-          expected = tag.lstrip("v")
+          expected = tag.removeprefix("v")
           loader = importlib.machinery.SourceFileLoader("antigravity_update", "antigravity-update")
           spec = importlib.util.spec_from_loader("antigravity_update", loader)
           assert spec is not None
@@ -51,26 +69,79 @@ jobs:
 
           if mod.VERSION != expected:
               sys.exit(f"Tag {tag} does not match antigravity-update VERSION={mod.VERSION!r}")
-          print(f"Verified tag {tag} matches antigravity-update VERSION={mod.VERSION}")
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^## \[{re.escape(expected)}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$"
+          if not re.search(pattern, changelog, flags=re.MULTILINE):
+              sys.exit(
+                  f"CHANGELOG.md is missing a dated release section matching '## [{expected}] - YYYY-MM-DD'"
+              )
+
+          print(f"Verified tag {tag} matches VERSION={mod.VERSION} and CHANGELOG.md")
           PY
 
       - name: Run pre-release checks
-        run: make check PYTHON=python3
+        run: make check PYTHON=python
+
+      - name: Dry-run asset staging and SHA256SUMS
+        run: |
+          mkdir -p dist
+          install -m 0755 antigravity-update dist/antigravity-update
+          install -m 0755 install.sh dist/install.sh
+          (cd dist && sha256sum antigravity-update install.sh > SHA256SUMS)
+          (cd dist && sha256sum -c --strict SHA256SUMS)
+
+  publish:
+    name: Publish release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Stage assets and generate SHA256SUMS
         run: |
           mkdir -p dist
           install -m 0755 antigravity-update dist/antigravity-update
-          (cd dist && sha256sum antigravity-update > SHA256SUMS)
+          install -m 0755 install.sh dist/install.sh
+          (cd dist && sha256sum antigravity-update install.sh > SHA256SUMS)
           (cd dist && sha256sum -c --strict SHA256SUMS)
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "$TAG" \
             dist/antigravity-update \
+            dist/install.sh \
             dist/SHA256SUMS \
-            --title "$GITHUB_REF_NAME" \
+            --draft \
+            --title "$TAG" \
             --generate-notes \
             --verify-tag
+
+          expected="SHA256SUMS,antigravity-update,install.sh"
+          uploaded=""
+          for _ in 1 2 3 4 5; do
+            if uploaded="$(gh release view "$TAG" --json assets --jq '[.assets[] | select(.state == "uploaded") | .name] | sort | join(",")')" && [[ "$uploaded" == "$expected" ]]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ "$uploaded" != "$expected" ]]; then
+            echo "Unexpected assets on draft release ${TAG}: got '${uploaded}', expected '${expected}'" >&2
+            exit 1
+          fi
+
+          gh release edit "$TAG" --draft=false --latest
