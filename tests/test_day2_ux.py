@@ -336,6 +336,240 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         self.assertFalse(cli.load_config(self.paths)["timer_enabled"])
         self.assertFalse(self.paths.timer_unit_path.exists())
 
+    def test_timer_and_config_mutations_require_lock_while_read_only_skips_lock(self) -> None:
+        def fake_run(cmd, **_kwargs):
+            return fake_completed(cmd, 0, stdout="inactive\n")
+
+        # Read-only commands never create update.lock or state_dir
+        self.assertEqual(
+            cli.main(
+                ["timer", "status"],
+                paths=self.paths,
+                run_cmd=fake_run,
+                out=io.StringIO(),
+                err=io.StringIO(),
+                env={},
+                is_tty=False,
+            ),
+            0,
+        )
+        self.assertEqual(
+            cli.main(
+                ["config", "--show"],
+                paths=self.paths,
+                out=io.StringIO(),
+                err=io.StringIO(),
+                env={},
+                is_tty=False,
+            ),
+            0,
+        )
+        self.assertEqual(
+            cli.main(
+                ["config"],
+                paths=self.paths,
+                out=io.StringIO(),
+                err=io.StringIO(),
+                env={},
+                is_tty=False,
+            ),
+            0,
+        )
+        self.assertFalse(self.paths.lock_path.exists())
+        self.assertFalse(self.paths.state_dir.exists())
+
+        # Mutating commands fail with LockError while FileLock is held; read-only still succeeds
+        with cli.FileLock(self.paths.lock_path):
+            with self.assertRaises(cli.LockError):
+                cli.cmd_timer("enable", self.paths, run_cmd=fake_run, out=io.StringIO())
+            with self.assertRaises(cli.LockError):
+                cli.cmd_timer("disable", self.paths, run_cmd=fake_run, out=io.StringIO())
+            with self.assertRaises(cli.LockError):
+                cli.cmd_config(self.paths, auto_update="on", out=io.StringIO())
+
+            err_timer = io.StringIO()
+            self.assertEqual(
+                cli.main(
+                    ["timer", "enable"],
+                    paths=self.paths,
+                    run_cmd=fake_run,
+                    out=io.StringIO(),
+                    err=err_timer,
+                    env={},
+                    is_tty=False,
+                ),
+                1,
+            )
+            self.assertIn("holds", err_timer.getvalue())
+
+            err_cfg = io.StringIO()
+            self.assertEqual(
+                cli.main(
+                    ["config", "--auto-update", "on"],
+                    paths=self.paths,
+                    out=io.StringIO(),
+                    err=err_cfg,
+                    env={},
+                    is_tty=False,
+                ),
+                1,
+            )
+            self.assertIn("holds", err_cfg.getvalue())
+
+            self.assertEqual(
+                cli.main(
+                    ["timer", "status"],
+                    paths=self.paths,
+                    run_cmd=fake_run,
+                    out=io.StringIO(),
+                    err=io.StringIO(),
+                    env={},
+                    is_tty=False,
+                ),
+                0,
+            )
+            self.assertEqual(
+                cli.main(
+                    ["config", "--show"],
+                    paths=self.paths,
+                    out=io.StringIO(),
+                    err=io.StringIO(),
+                    env={},
+                    is_tty=False,
+                ),
+                0,
+            )
+
+        # main("install") invokes install_timer strictly inside FileLock
+        routes, _ = self._hub_routes("2.36.0")
+        urlopen, _ = make_router(routes)
+        lock_held_during_install_timer: list[bool] = []
+        real_install_timer = cli.install_timer
+
+        def spy_install_timer(paths, **kwargs):
+            try:
+                with cli.FileLock(paths.lock_path):
+                    lock_held_during_install_timer.append(False)
+            except cli.LockError:
+                lock_held_during_install_timer.append(True)
+            return real_install_timer(paths, **kwargs)
+
+        with mock.patch.object(cli, "install_timer", side_effect=spy_install_timer), mock.patch.object(
+            cli, "_refresh_desktop_caches"
+        ):
+            rc = cli.main(
+                ["install", "--mode", "app"],
+                paths=self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                run_cmd=fake_run,
+                out=io.StringIO(),
+                err=io.StringIO(),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(lock_held_during_install_timer, [True])
+
+    def test_cancelled_or_deferred_install_does_not_create_timer_units(self) -> None:
+        self._seed_installed("app", "2.35.0")
+        routes, _ = self._hub_routes("2.36.0")
+        urlopen, _ = make_router(routes)
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            recorded.append(list(cmd))
+            return fake_completed(cmd, 0)
+
+        self._seed_running_pid("app", pid=5555)
+
+        # 1. Interactive decline ("n") does not create timer units
+        out_no = io.StringIO()
+        rc_no = cli.main(
+            ["install", "--mode", "app"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            input_fn=lambda _p: "n",
+            run_cmd=fake_run,
+            out=out_no,
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc_no, 0)
+        self.assertIn("Update cancelled.", out_no.getvalue())
+        self.assertFalse(self.paths.service_unit_path.exists())
+        self.assertFalse(self.paths.timer_unit_path.exists())
+        self.assertEqual(recorded, [])
+
+        # 2. --defer-if-running on TTY does not create timer units
+        rc_defer = cli.main(
+            ["install", "--mode", "app", "--defer-if-running"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc_defer, 0)
+        self.assertFalse(self.paths.service_unit_path.exists())
+        self.assertFalse(self.paths.timer_unit_path.exists())
+        self.assertEqual(recorded, [])
+
+        # 3. Non-TTY pre-download defer does not create timer units
+        rc_non_tty = cli.main(
+            ["install", "--mode", "app"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc_non_tty, 0)
+        self.assertFalse(self.paths.service_unit_path.exists())
+        self.assertFalse(self.paths.timer_unit_path.exists())
+        self.assertEqual(recorded, [])
+
+        # 4. Non-TTY pre-swap TOCTOU defer (without --defer-if-running) does not create timer units
+        (self.proc_root / "5555" / "exe").unlink()
+        (self.proc_root / "5555").rmdir()
+        real_extract_icon = cli.extract_icon
+
+        def spawn_before_swap(variant_key: str, bundle_dir: Path) -> bytes:
+            data = real_extract_icon(variant_key, bundle_dir)
+            self._seed_running_pid(variant_key, pid=6666)
+            return data
+
+        with mock.patch.object(cli, "extract_icon", side_effect=spawn_before_swap):
+            rc_toctou = cli.main(
+                ["install", "--mode", "app"],
+                paths=self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                run_cmd=fake_run,
+                out=io.StringIO(),
+                err=io.StringIO(),
+            )
+        self.assertEqual(rc_toctou, 0)
+        self.assertFalse(self.paths.service_unit_path.exists())
+        self.assertFalse(self.paths.timer_unit_path.exists())
+        self.assertEqual(recorded, [])
+        self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
+
 
 class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
     def test_nm_online_offline_exits_zero_without_http(self) -> None:
