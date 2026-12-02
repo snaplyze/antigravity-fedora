@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
-import json
 import os
 import unittest
 from pathlib import Path
@@ -14,42 +12,36 @@ if __package__:
     from .support import (
         FAKE_PNG,
         BaseUpdaterTestCase,
-        build_hub_tarball,
-        build_ide_tarball,
         cli,
         fake_completed,
+        hub_routes,
+        ide_routes,
         make_router,
+        render_cli_help,
+        seed_installed_variant,
+        seed_running_pid,
     )
 else:
     from support import (
         FAKE_PNG,
         BaseUpdaterTestCase,
-        build_hub_tarball,
-        build_ide_tarball,
         cli,
         fake_completed,
+        hub_routes,
+        ide_routes,
         make_router,
+        render_cli_help,
+        seed_installed_variant,
+        seed_running_pid,
     )
 
 
 class BaseMigrationTestCase(BaseUpdaterTestCase):
     isolate_rpm = False
 
-    def _seed_variant(self, key: str, version: str = "2.36.0") -> None:
-        variant = cli.VARIANTS[key]
-        ver_dir = self.paths.versions_dir(key) / version
-        ver_dir.mkdir(parents=True, exist_ok=True)
-        (ver_dir / "version.txt").write_text(f"{version}\n", encoding="utf-8")
-        bin_file = ver_dir / variant.binary_name
-        bin_file.write_text("#!/bin/sh\n", encoding="utf-8")
-        os.chmod(bin_file, 0o755)
-        cli.atomic_symlink(Path("versions") / version, self.paths.current_link(key))
-        cli.atomic_symlink(self.paths.current_link(key) / variant.binary_name, self.paths.bin_link(key))
-        cli.atomic_write_bytes(self.paths.icon_path(key), FAKE_PNG, mode=0o644)
-        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
-        self.paths.desktop_path(key).write_text(
-            f"[Desktop Entry]\nName={variant.pretty_name}\nExec={self.paths.bin_link(key)}\n",
-            encoding="utf-8",
+    def _seed_variant(self, key: str, version: str = "2.36.0") -> Path:
+        return seed_installed_variant(
+            self.paths, key, version, with_binary=True, with_desktop=True
         )
 
     def _seed_legacy_opt(self, key: str, *, include_desktop: bool = True) -> None:
@@ -77,15 +69,14 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
             return fake_completed(cmd, 0)
 
         # --agent removes only app
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.main(
-                ["uninstall", "--agent"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-                env={},
-            )
+        rc = cli.main(
+            ["uninstall", "--agent"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            env={},
+        )
         self.assertEqual(rc, 0)
         self.assertFalse(self.paths.variant_root("app").exists())
         self.assertFalse(self.paths.bin_link("app").is_symlink())
@@ -96,15 +87,14 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
 
         # --ide removes ide
         recorded.clear()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_ide = cli.main(
-                ["uninstall", "--ide"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-                env={},
-            )
+        rc_ide = cli.main(
+            ["uninstall", "--ide"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            env={},
+        )
         self.assertEqual(rc_ide, 0)
         self.assertFalse(self.paths.variant_root("ide").exists())
         self.assertEqual([c for c in recorded if c[0] != "rpm"], [])
@@ -114,81 +104,57 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
         recorded.clear()
         self._seed_variant("app")
         self._seed_variant("ide")
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_both = cli.main(
-                ["uninstall", "--both"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-                env={},
-            )
+        rc_both = cli.main(
+            ["uninstall", "--both"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            env={},
+        )
         self.assertEqual(rc_both, 0)
         self.assertFalse(self.paths.variant_root("app").exists())
         self.assertFalse(self.paths.variant_root("ide").exists())
         self.assertEqual([c for c in recorded if c[0] != "rpm"], [])
         self.assertEqual(len(recorded), 1)
-        self.assertEqual(recorded[0], ["rpm", "-q", "--qf", "%{NAME}\n", "--", "antigravity2", "antigravity2-ide"])
+        self.assertEqual(
+            recorded[0],
+            ["rpm", "-q", "--qf", "%{NAME}\n", "--", "antigravity2", "antigravity2-ide"],
+        )
 
-    def test_interactive_menu_choices_and_invalid_input(self) -> None:
+    def test_interactive_menu_choices(self) -> None:
         no_rpm = lambda cmd, **_kw: fake_completed(cmd, 1)
 
-        # Choice 1 -> App only
-        self._seed_variant("app")
-        self._seed_variant("ide")
-        out1 = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc1 = cli.main(
-                ["uninstall"],
-                paths=self.paths,
-                is_tty=True,
-                input_fn=lambda _p: "1",
-                run_cmd=no_rpm,
-                out=out1,
-                env={},
-            )
-        self.assertEqual(rc1, 0)
-        self.assertFalse(self.paths.variant_root("app").exists())
-        self.assertTrue(self.paths.variant_root("ide").is_dir())
-        menu_text = out1.getvalue()
-        self.assertIn("1) Antigravity 2.0", menu_text)
-        self.assertIn("2) Antigravity IDE", menu_text)
-        self.assertIn("3) Both", menu_text)
-        self.assertNotIn("(Hub)", menu_text)
+        cases = (
+            ("1", False, True),
+            ("2", True, False),
+            ("3", False, False),
+        )
+        for choice, expect_app, expect_ide in cases:
+            with self.subTest(choice=choice):
+                self._seed_variant("app")
+                self._seed_variant("ide")
+                out = io.StringIO()
+                rc = cli.main(
+                    ["uninstall"],
+                    paths=self.paths,
+                    is_tty=True,
+                    input_fn=lambda _p, _c=choice: _c,
+                    run_cmd=no_rpm,
+                    out=out,
+                    env={},
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(self.paths.variant_root("app").exists(), expect_app)
+                self.assertEqual(self.paths.variant_root("ide").exists(), expect_ide)
+                menu_text = out.getvalue()
+                self.assertIn("1) Antigravity 2.0", menu_text)
+                self.assertIn("2) Antigravity IDE", menu_text)
+                self.assertIn("3) Both", menu_text)
+                self.assertNotIn("(Hub)", menu_text)
 
-        # Choice 2 -> IDE only
-        self._seed_variant("app")
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc2 = cli.main(
-                ["uninstall"],
-                paths=self.paths,
-                is_tty=True,
-                input_fn=lambda _p: "2",
-                run_cmd=no_rpm,
-                out=io.StringIO(),
-                env={},
-            )
-        self.assertEqual(rc2, 0)
-        self.assertFalse(self.paths.variant_root("ide").exists())
-        self.assertTrue(self.paths.variant_root("app").is_dir())
-
-        # Choice 3 -> Both
-        self._seed_variant("ide")
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc3 = cli.main(
-                ["uninstall"],
-                paths=self.paths,
-                is_tty=True,
-                input_fn=lambda _p: "3",
-                run_cmd=no_rpm,
-                out=io.StringIO(),
-                env={},
-            )
-        self.assertEqual(rc3, 0)
-        self.assertFalse(self.paths.variant_root("app").exists())
-        self.assertFalse(self.paths.variant_root("ide").exists())
-
-        # Invalid choice
+    def test_interactive_menu_invalid_input(self) -> None:
+        no_rpm = lambda cmd, **_kw: fake_completed(cmd, 1)
         err = io.StringIO()
         rc_bad = cli.main(
             ["uninstall"],
@@ -233,9 +199,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
 
     def test_uninstall_dry_run_and_running_process_warning_without_kill(self) -> None:
         self._seed_variant("app")
-        pdir = self.proc_root / "777"
-        pdir.mkdir()
-        os.symlink(str(self.paths.variant_root("app") / "versions" / "2.36.0" / "antigravity"), pdir / "exe")
+        seed_running_pid(self.proc_root, self.paths, "app", 777, version="2.36.0")
 
         out = io.StringIO()
         with mock.patch.object(os, "kill") as mock_kill:
@@ -273,15 +237,14 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
 
         recorded: list[list[str]] = []
         out = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.main(
-                ["uninstall", "--app", "--user"],
-                paths=self.paths,
-                is_tty=True,
-                run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
-                out=out,
-                env={},
-            )
+        rc = cli.main(
+            ["uninstall", "--app", "--user"],
+            paths=self.paths,
+            is_tty=True,
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
+            out=out,
+            env={},
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(recorded, [])
         self.assertNotIn("sudo", out.getvalue())
@@ -307,8 +270,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
         self.assertNotIn(sys_legacy, found)
         self.assertIn(self.paths.legacy_opt_dirs("app")[0], found)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            cli.uninstall_variants(["app"], self.paths, user_only=True, is_tty=False, out=io.StringIO())
+        cli.uninstall_variants(["app"], self.paths, user_only=True, is_tty=False, out=io.StringIO())
         self.assertTrue(v1_user.is_file())
 
     def test_legacy_opt_non_tty_never_runs_sudo_even_with_yes(self) -> None:
@@ -423,15 +385,14 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         no_rpm = lambda cmd, **_kw: fake_completed(cmd, 1)
 
         # Remove app only -> state_dir and shared data root remain
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc1 = cli.main(
-                ["uninstall", "--app"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=no_rpm,
-                out=io.StringIO(),
-                env={},
-            )
+        rc1 = cli.main(
+            ["uninstall", "--app"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=no_rpm,
+            out=io.StringIO(),
+            env={},
+        )
         self.assertEqual(rc1, 0)
         self.assertTrue(self.paths.state_dir.is_dir())
         self.assertTrue(self.paths.app_data_root.is_dir())
@@ -439,15 +400,14 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         # Remove last remaining variant (ide) -> state_dir and empty data root removed,
         # cli_bin_path kept by default and printed
         out = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc2 = cli.main(
-                ["uninstall", "--ide"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=no_rpm,
-                out=out,
-                env={},
-            )
+        rc2 = cli.main(
+            ["uninstall", "--ide"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=no_rpm,
+            out=out,
+            env={},
+        )
         self.assertEqual(rc2, 0)
         self.assertFalse(self.paths.state_dir.exists())
         self.assertFalse(self.paths.app_data_root.exists())
@@ -474,9 +434,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
             )
             return real_exit(lock_self, exc_type, exc, tb)
 
-        with mock.patch.object(cli.FileLock, "__exit__", spy_exit), mock.patch.object(
-            cli, "_refresh_desktop_caches"
-        ):
+        with mock.patch.object(cli.FileLock, "__exit__", spy_exit):
             rc = cli.main(
                 ["uninstall", "--app", "--user"],
                 paths=self.paths,
@@ -517,28 +475,28 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         app_settings.write_text('{"theme":"dark"}\n', encoding="utf-8")
 
         for flag in ("--self", "--purge"):
-            self._seed_variant("app")
-            self.paths.cli_bin_path.parent.mkdir(parents=True, exist_ok=True)
-            self.paths.cli_bin_path.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            cli.save_config(self.paths, {"timer_enabled": True, "auto_update": True})
+            with self.subTest(flag=flag):
+                self._seed_variant("app")
+                self.paths.cli_bin_path.parent.mkdir(parents=True, exist_ok=True)
+                self.paths.cli_bin_path.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+                cli.save_config(self.paths, {"timer_enabled": True, "auto_update": True})
 
-            # Dry-run leaves cli_bin_path and updater config intact
-            out_dry = io.StringIO()
-            rc_dry = cli.main(
-                ["uninstall", "--app", flag, "--dry-run"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=no_rpm,
-                out=out_dry,
-                env={},
-            )
-            self.assertEqual(rc_dry, 0)
-            self.assertTrue(self.paths.cli_bin_path.is_file())
-            self.assertTrue(self.paths.config_path.is_file())
-            self.assertIn(str(self.paths.config_path), out_dry.getvalue())
+                # Dry-run leaves cli_bin_path and updater config intact
+                out_dry = io.StringIO()
+                rc_dry = cli.main(
+                    ["uninstall", "--app", flag, "--dry-run"],
+                    paths=self.paths,
+                    is_tty=False,
+                    run_cmd=no_rpm,
+                    out=out_dry,
+                    env={},
+                )
+                self.assertEqual(rc_dry, 0)
+                self.assertTrue(self.paths.cli_bin_path.is_file())
+                self.assertTrue(self.paths.config_path.is_file())
+                self.assertIn(str(self.paths.config_path), out_dry.getvalue())
 
-            # Real run removes cli_bin_path and updater config, keeping ~/.config/Antigravity/
-            with mock.patch.object(cli, "_refresh_desktop_caches"):
+                # Real run removes cli_bin_path and updater config, keeping ~/.config/Antigravity/
                 rc = cli.main(
                     ["uninstall", "--app", flag],
                     paths=self.paths,
@@ -547,18 +505,14 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
                     out=io.StringIO(),
                     env={},
                 )
-            self.assertEqual(rc, 0)
-            self.assertFalse(self.paths.cli_bin_path.exists())
-            self.assertFalse(self.paths.config_path.exists())
-            self.assertFalse(self.paths.config_dir.exists())
-            self.assertTrue(app_settings.is_file())
+                self.assertEqual(rc, 0)
+                self.assertFalse(self.paths.cli_bin_path.exists())
+                self.assertFalse(self.paths.config_path.exists())
+                self.assertFalse(self.paths.config_dir.exists())
+                self.assertTrue(app_settings.is_file())
 
         # --self/--purge help text documents updater config removal and preserving ~/.config/Antigravity/
-        parser = cli.build_parser()
-        subparsers_action = next(
-            a for a in parser._actions if isinstance(a, cli.argparse._SubParsersAction)
-        )
-        uninstall_help = " ".join(subparsers_action.choices["uninstall"].format_help().split())
+        uninstall_help = " ".join(render_cli_help(["uninstall", "--help"]).split())
         self.assertIn("updater config", uninstall_help)
         self.assertIn("~/.config/Antigravity/", uninstall_help)
 
@@ -568,15 +522,14 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         no_rpm = lambda cmd, **_kw: fake_completed(cmd, 1)
 
         out = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.main(
-                ["uninstall", "--app"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=no_rpm,
-                out=out,
-                env={},
-            )
+        rc = cli.main(
+            ["uninstall", "--app"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=no_rpm,
+            out=out,
+            env={},
+        )
         self.assertEqual(rc, 0)
         self.assertNotIn("was kept. Pass --self or --purge", out.getvalue())
 
@@ -652,16 +605,15 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         self.assertFalse(cli._has_any_installed_variant(self.paths, exclude=["app"]))
 
         recorded: list[list[str]] = []
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.main(
-                ["uninstall", "--app", "--purge", "--user"],
-                paths=self.paths,
-                is_tty=False,
-                run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
-                out=io.StringIO(),
-                err=io.StringIO(),
-                env={},
-            )
+        rc = cli.main(
+            ["uninstall", "--app", "--purge", "--user"],
+            paths=self.paths,
+            is_tty=False,
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
+            out=io.StringIO(),
+            err=io.StringIO(),
+            env={},
+        )
         self.assertEqual(rc, 0)
         self.assertFalse(self.paths.app_data_root.exists())
         self.assertFalse(self.paths.timer_unit_path.exists())
@@ -698,16 +650,15 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
             return fake_completed(cmd, 0)
 
         err = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.main(
-                ["uninstall", "--app", "--purge", "--yes"],
-                paths=self.paths,
-                is_tty=True,
-                run_cmd=fake_run,
-                out=io.StringIO(),
-                err=err,
-                env={},
-            )
+        rc = cli.main(
+            ["uninstall", "--app", "--purge", "--yes"],
+            paths=self.paths,
+            is_tty=True,
+            run_cmd=fake_run,
+            out=io.StringIO(),
+            err=err,
+            env={},
+        )
         self.assertEqual(rc, 1)
         self.assertIn("Legacy system cleanup failed", err.getvalue())
         # All local artifacts were cleanly torn down despite sudo failure
@@ -723,7 +674,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         self.assertTrue(app_settings.is_file())
         self.assertIn(["systemctl", "--user", "stop", "antigravity-notify.service"], recorded)
 
-    def test_atomic_and_rpm_owned_paths_excluded_from_sudo_rm(self) -> None:
+    def test_atomic_excludes_rpm_owned_and_readonly_paths_from_sudo_rm(self) -> None:
         # 1. Fedora Atomic + legacy RPM owning /usr desktop & pixmap, writable /opt unowned
         self.ostree_booted.write_text("", encoding="utf-8")
         self._seed_legacy_opt("app")
@@ -790,11 +741,13 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         self.assertIn("read-only system path(s) on Fedora Atomic", out_ro.getvalue())
         self.assertIn("rpm-ostree uninstall", out_ro.getvalue())
 
-        # 3. Traditional Fedora with all legacy paths owned by RPM -> zero sudo calls, recommends dnf
-        self.ostree_booted.unlink()
+    def test_traditional_fedora_rpm_owned_paths_excluded_and_non_package_text_not_owned(
+        self,
+    ) -> None:
         self._seed_legacy_opt("app")
-        recorded.clear()
+        recorded: list[list[str]] = []
 
+        # 1. Traditional Fedora with all legacy paths owned by RPM -> zero sudo calls, recommends dnf
         def trad_all_owned(cmd, **_kw):
             recorded.append(list(cmd))
             if cmd[:2] == ["rpm", "-q"]:
@@ -816,7 +769,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
         self.assertFalse(any(c[0] == "sudo" for c in recorded))
         self.assertIn("sudo dnf remove antigravity2", out_trad.getvalue())
 
-        # 4. rpm -qf returning rc=0 with non-package text or empty stdout is NOT treated as RPM-owned
+        # 2. rpm -qf returning rc=0 with non-package text is NOT treated as RPM-owned
         recorded.clear()
         out_unowned = io.StringIO()
         rc_unowned = cli.main(
@@ -833,20 +786,10 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
 
 
 class TestOptMigrationDuringInstall(BaseMigrationTestCase):
-    def _hub_router(self, version: str = "2.36.0"):
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": version, "execution_id": "42"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/{version}-42/linux-x64/Antigravity.tar.gz"
-        return make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
-
     def test_fresh_install_with_opt_non_tty_interactive_and_sudo_failure(self) -> None:
         self._seed_legacy_opt("app")
-        urlopen, _ = self._hub_router()
+        routes, _ = hub_routes("2.36.0", "42")
+        urlopen, _ = make_router(routes)
         recorded: list[list[str]] = []
 
         def fake_run_non_tty(cmd, **_kw):
@@ -857,18 +800,17 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
 
         # Non-TTY completes install and prints sudo command without running sudo
         out = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=fake_run_non_tty,
-                out=out,
-            )
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=fake_run_non_tty,
+            out=out,
+        )
         self.assertEqual(rc, 0)
         self.assertTrue(self.paths.current_link("app").is_symlink())
         self.assertFalse(any(c[0] == "sudo" for c in recorded))
@@ -887,20 +829,19 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
             return fake_completed(cmd, 1)
 
         out_fail = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc_fail = cli.install_or_update_variant(
-                "app",
-                self.paths,
-                force=True,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=True,
-                input_fn=lambda _p: "y",
-                run_cmd=fake_run_sudo_fail,
-                out=out_fail,
-            )
+        rc_fail = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            force=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            input_fn=lambda _p: "y",
+            run_cmd=fake_run_sudo_fail,
+            out=out_fail,
+        )
         self.assertEqual(rc_fail, 0)
         self.assertEqual(len(sudo_calls), 1)
         self.assertEqual(sudo_calls[0][:4], ["sudo", "rm", "-rf", "--"])
@@ -908,7 +849,8 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
 
     def test_dry_run_reports_opt_without_running_sudo(self) -> None:
         self._seed_legacy_opt("app")
-        urlopen, _ = self._hub_router()
+        routes, _ = hub_routes("2.36.0", "42")
+        urlopen, _ = make_router(routes)
         recorded: list[list[str]] = []
 
         def fake_run(cmd, **_kw):
@@ -932,6 +874,32 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
         self.assertFalse(any(c[0] == "sudo" for c in recorded))
         self.assertIn("sudo rm -rf --", out.getvalue())
         self.assertIn("[dry-run]", out.getvalue())
+
+    def test_migration_missing_sudo_warns_without_failing(self) -> None:
+        self._seed_legacy_opt("app")
+        routes, _ = hub_routes("2.36.0", "42")
+        urlopen, _ = make_router(routes)
+
+        def missing_sudo(cmd, **_kw):
+            if cmd[0] == "rpm":
+                return fake_completed(cmd, 1)
+            raise FileNotFoundError("sudo")
+
+        out = io.StringIO()
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            assume_yes=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            run_cmd=missing_sudo,
+            out=out,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("'sudo' not found in PATH", out.getvalue())
 
 
 class TestRPMAndOSDetection(BaseMigrationTestCase):
@@ -979,7 +947,7 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
         self.assertFalse(cli.report_legacy_rpm("app", self.paths, run_cmd=raise_fnf, out=out_fnf))
         self.assertEqual(out_fnf.getvalue(), "")
 
-    def test_batched_rpm_query_avoids_prefix_collision_and_batches_update_all(self) -> None:
+    def test_batched_rpm_query_avoids_prefix_collision_and_localized_missing(self) -> None:
         # 1. Partial rc=1 with only antigravity2-ide installed must NOT match antigravity2
         calls: list[list[str]] = []
 
@@ -993,7 +961,10 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
 
         detected = cli.detect_installed_rpms(["app", "ide"], self.paths, run_cmd=only_ide_run)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0], ["rpm", "-q", "--qf", "%{NAME}\n", "--", "antigravity2", "antigravity2-ide"])
+        self.assertEqual(
+            calls[0],
+            ["rpm", "-q", "--qf", "%{NAME}\n", "--", "antigravity2", "antigravity2-ide"],
+        )
         self.assertIsNone(detected["app"])
         self.assertEqual(detected["ide"], ("antigravity2-ide", "sudo dnf remove antigravity2-ide"))
 
@@ -1013,24 +984,12 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
         self.assertEqual(detected_app["app"], ("antigravity2", "sudo dnf remove antigravity2"))
         self.assertIsNone(detected_app["ide"])
 
-        # 3. update --mode all refreshes desktop caches ONCE and calls rpm -q ONCE
+    def test_update_all_batches_desktop_caches_and_rpm_query(self) -> None:
         self._seed_variant("app", "2.35.0")
         self._seed_variant("ide", "2.8.0")
-        hub_tar = build_hub_tarball()
-        ide_tar = build_ide_tarball()
-        ide_sha = hashlib.sha256(ide_tar).hexdigest()
-        hub_dl = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-11/linux-x64/Antigravity.tar.gz"
-        ide_dl = "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz"
-        ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (json.dumps({"version": "2.36.0", "execution_id": "11"}).encode(), None),
-                hub_dl: (hub_tar, {"Content-Length": str(len(hub_tar))}),
-                cli.IDE_RELEASES_URL: (json.dumps({"version": "2.9.0"}).encode(), None),
-                ide_api: (json.dumps({"sha256hash": ide_sha, "url": ide_dl}).encode(), None),
-                ide_dl: (ide_tar, {"Content-Length": str(len(ide_tar))}),
-            }
-        )
+        app_r, _ = hub_routes("2.36.0", "11")
+        ide_r, _ = ide_routes("2.9.0", exec_id=None)
+        urlopen, _ = make_router({**app_r, **ide_r})
 
         rpm_calls: list[list[str]] = []
 
@@ -1038,21 +997,22 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
             rpm_calls.append(list(cmd))
             return fake_completed(cmd, 1)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches") as mock_refresh:
-            rc = cli.main(
-                ["update", "--mode", "all"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=track_rpm,
-                out=io.StringIO(),
-                err=io.StringIO(),
-            )
+        assert self.mock_refresh_desktop_caches is not None
+        self.mock_refresh_desktop_caches.reset_mock()
+        rc = cli.main(
+            ["update", "--mode", "all"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=track_rpm,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
         self.assertEqual(rc, 0)
-        self.assertEqual(mock_refresh.call_count, 1)
+        self.assertEqual(self.mock_refresh_desktop_caches.call_count, 1)
         self.assertEqual(
             rpm_calls,
             [["rpm", "-q", "--qf", "%{NAME}\n", "--", "antigravity2", "antigravity2-ide"]],
@@ -1060,53 +1020,66 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
 
         # Up-to-date update --mode all makes 0 desktop cache refreshes and still 1 batched rpm -q
         rpm_calls.clear()
-        with mock.patch.object(cli, "_refresh_desktop_caches") as mock_refresh_noop:
-            rc_noop = cli.main(
-                ["update", "--mode", "all"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=track_rpm,
-                out=io.StringIO(),
-                err=io.StringIO(),
-            )
+        self.mock_refresh_desktop_caches.reset_mock()
+        rc_noop = cli.main(
+            ["update", "--mode", "all"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=track_rpm,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
         self.assertEqual(rc_noop, 0)
-        self.assertEqual(mock_refresh_noop.call_count, 0)
+        self.assertEqual(self.mock_refresh_desktop_caches.call_count, 0)
         self.assertEqual(
             rpm_calls,
             [["rpm", "-q", "--qf", "%{NAME}\n", "--", "antigravity2", "antigravity2-ide"]],
         )
 
-        # Partial failure in update --mode all (app updates, ide fails) STILL refreshes caches once
+    def test_update_all_partial_failure_still_refreshes_caches_once(self) -> None:
         self._seed_variant("app", "2.35.0")
         self._seed_variant("ide", "2.8.0")
-        urlopen_partial, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (json.dumps({"version": "2.36.0", "execution_id": "11"}).encode(), None),
-                hub_dl: (hub_tar, {"Content-Length": str(len(hub_tar))}),
-                cli.IDE_RELEASES_URL: (b"{bad-json", None),
-            }
+        app_r, _ = hub_routes("2.36.0", "11")
+        urlopen_partial, _ = make_router({**app_r, cli.IDE_RELEASES_URL: (b"{bad-json", None)})
+
+        rpm_calls: list[list[str]] = []
+
+        def track_rpm(cmd, **_kw):
+            rpm_calls.append(list(cmd))
+            return fake_completed(cmd, 1)
+
+        assert self.mock_refresh_desktop_caches is not None
+        self.mock_refresh_desktop_caches.reset_mock()
+        rc_partial = cli.main(
+            ["update", "--mode", "all"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_partial,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=track_rpm,
+            out=io.StringIO(),
+            err=io.StringIO(),
         )
-        rpm_calls.clear()
-        with mock.patch.object(cli, "_refresh_desktop_caches") as mock_refresh_partial:
-            rc_partial = cli.main(
-                ["update", "--mode", "all"],
-                paths=self.paths,
-                machine="x86_64",
-                urlopen=urlopen_partial,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=track_rpm,
-                out=io.StringIO(),
-                err=io.StringIO(),
-            )
         self.assertEqual(rc_partial, 1)
-        self.assertEqual(mock_refresh_partial.call_count, 1)
+        self.assertEqual(self.mock_refresh_desktop_caches.call_count, 1)
         self.assertEqual(rpm_calls, [["rpm", "-q", "--qf", "%{NAME}\n", "--", "antigravity2"]])
+
+    def test_detect_installed_rpm_direct_and_empty_inputs(self) -> None:
+        detected = cli.detect_installed_rpm(
+            "app",
+            self.paths,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 0, stdout="antigravity2\n"),
+        )
+        self.assertEqual(detected, ("antigravity2", "sudo dnf remove antigravity2"))
+        self.assertEqual(cli._query_installed_rpms([], self.paths), {})
+        self.assertEqual(cli.detect_installed_rpms([], self.paths), {})
+        self.assertEqual(cli.build_sudo_cleanup_commands([], self.paths), [])
 
 
 class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
@@ -1118,15 +1091,8 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         old_pixmap = self.paths.pixmaps_dir / "antigravity.png"
         old_pixmap.write_bytes(FAKE_PNG)
 
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "7"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-7/linux-x64/Antigravity.tar.gz"
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes, _ = hub_routes("2.36.0", "7")
+        urlopen, _ = make_router(routes)
 
         # Dry-run leaves legacy dir and pixmap intact
         rc_dry = cli.install_or_update_variant(
@@ -1146,18 +1112,17 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         self.assertTrue(old_pixmap.is_file())
 
         # Real upgrade extracts hicolor icon, removes old pixmap + empty pixmaps/, removes legacy dir
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
-                out=io.StringIO(),
-            )
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
+            out=io.StringIO(),
+        )
         self.assertEqual(rc, 0)
         self.assertTrue(self.paths.icon_path("app").is_file())
         self.assertFalse(old_pixmap.exists())
@@ -1174,30 +1139,22 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         pdir.mkdir(parents=True)
         os.symlink(f"{legacy_dir / 'antigravity'} (deleted)", pdir / "exe")
 
-        tarball = build_hub_tarball()
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "8"}).encode()
-        dl_url = f"{cli.HUB_DOWNLOAD_BASE}/2.36.0-8/linux-x64/Antigravity.tar.gz"
-        urlopen, _ = make_router(
-            {
-                cli.HUB_RELEASES_URL: (rel_json, None),
-                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
-            }
-        )
+        routes, _ = hub_routes("2.36.0", "8")
+        urlopen, _ = make_router(routes)
 
         out = io.StringIO()
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.install_or_update_variant(
-                "app",
-                self.paths,
-                assume_yes=True,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=True,
-                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
-                out=out,
-            )
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            assume_yes=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
+            out=out,
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
         self.assertTrue(legacy_dir.is_dir())
@@ -1225,21 +1182,20 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         shared_pixmap = self.paths.pixmaps_dir / "antigravity.png"
         shared_pixmap.write_bytes(FAKE_PNG)
 
-        rel_json = json.dumps({"version": "2.36.0", "execution_id": "1"}).encode()
-        urlopen, _ = make_router({cli.HUB_RELEASES_URL: (rel_json, None)})
+        routes, _ = hub_routes("2.36.0", "1", include_download=False)
+        urlopen, _ = make_router(routes)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.install_or_update_variant(
-                "app",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
-                out=io.StringIO(),
-            )
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
+            out=io.StringIO(),
+        )
         self.assertEqual(rc, 0)
         # App got its hicolor icon, but shared pixmap is preserved because IDE still needs it
         self.assertEqual(self.paths.icon_path("app").read_bytes(), FAKE_PNG)
@@ -1247,8 +1203,7 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
 
         # Once IDE gets its hicolor icon, migrating removes shared pixmap and empty pixmaps/
         cli.atomic_write_bytes(self.paths.icon_path("ide"), FAKE_PNG, mode=0o644)
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            migrated = cli.migrate_legacy_user_pixmap("app", self.paths, out=io.StringIO())
+        migrated = cli.migrate_legacy_user_pixmap("app", self.paths, out=io.StringIO())
         self.assertTrue(migrated)
         self.assertFalse(shared_pixmap.exists())
         self.assertFalse(self.paths.pixmaps_dir.exists())
@@ -1276,40 +1231,29 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
             encoding="utf-8",
         )
 
-        ide_rel = json.dumps({"version": "2.9.0", "execution_id": "1"}).encode()
-        ide_api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
-        ide_api = json.dumps(
-            {
-                "sha256hash": "a" * 64,
-                "url": "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz",
-            }
-        ).encode()
-        urlopen, _ = make_router(
-            {
-                cli.IDE_RELEASES_URL: (ide_rel, None),
-                ide_api_url: (ide_api, None),
-            }
-        )
+        routes, _ = ide_routes("2.9.0", "1", sha256="a" * 64, include_download=False)
+        urlopen, _ = make_router(routes)
 
-        with mock.patch.object(cli, "_refresh_desktop_caches") as mock_refresh:
-            rc = cli.install_or_update_variant(
-                "ide",
-                self.paths,
-                machine="x86_64",
-                urlopen=urlopen,
-                disk_usage=self.ok_disk,
-                env={},
-                is_tty=False,
-                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
-                out=io.StringIO(),
-            )
+        assert self.mock_refresh_desktop_caches is not None
+        self.mock_refresh_desktop_caches.reset_mock()
+        rc = cli.install_or_update_variant(
+            "ide",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
+            out=io.StringIO(),
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(self.paths.icon_path("ide").read_bytes(), FAKE_PNG)
         self.assertFalse(shared_pixmap.exists())
         updated_desktop = ide_desktop.read_text(encoding="utf-8")
         self.assertNotIn("Icon=antigravity\n", updated_desktop)
         self.assertEqual(updated_desktop.count("Icon=antigravity-ide\n"), 2)
-        mock_refresh.assert_called_once()
+        self.mock_refresh_desktop_caches.assert_called_once()
 
         # v1.x legacy desktop with LEGACY_MARKER is never modified
         ide_desktop.write_text(
@@ -1350,22 +1294,87 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         self._seed_variant("app")
         self._seed_legacy_opt("app")
 
-        def fail_sudo(cmd: list[str], **_kwargs: object) -> mock.Mock:
-            return mock.Mock(returncode=1, stdout="", stderr="sudo failed")
+        def fail_sudo(cmd: list[str], **_kwargs: object) -> object:
+            return fake_completed(cmd, 1, stderr="sudo failed")
 
-        with mock.patch.object(cli, "_refresh_desktop_caches"):
-            rc = cli.main(
-                ["uninstall", "--app", "--yes"],
-                paths=self.paths,
-                env={},
-                is_tty=True,
-                run_cmd=fail_sudo,
-                out=io.StringIO(),
-                err=io.StringIO(),
-            )
+        rc = cli.main(
+            ["uninstall", "--app", "--yes"],
+            paths=self.paths,
+            env={},
+            is_tty=True,
+            run_cmd=fail_sudo,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
         self.assertEqual(rc, 1)
         self.assertFalse(self.paths.lock_path.exists())
         self.assertFalse(self.paths.state_dir.exists())
+
+    def test_legacy_pixmap_desktop_icon_edge_cases_and_batched_cache_dirty(self) -> None:
+        # 1. _update_legacy_desktop_icon returns False when missing, on OSError, and when already updated
+        self.assertFalse(cli._update_legacy_desktop_icon("ide", self.paths))
+        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        ide_desktop = self.paths.desktop_path("ide")
+        ide_desktop.write_text("[Desktop Entry]\nIcon=antigravity-ide\n", encoding="utf-8")
+        self.assertFalse(cli._update_legacy_desktop_icon("ide", self.paths))
+        with mock.patch.object(Path, "read_text", side_effect=OSError("unreadable")):
+            self.assertFalse(cli._update_legacy_desktop_icon("ide", self.paths))
+
+        # 2. _migrate_legacy_user_pixmap no-op when target icon exists and shared pixmap needed by other variant
+        legacy_ide = self.paths.legacy_user_dirs("ide")[0]
+        legacy_ide.mkdir(parents=True)
+        self.paths.pixmaps_dir.mkdir(parents=True, exist_ok=True)
+        shared_pixmap = self.paths.pixmaps_dir / "antigravity.png"
+        shared_pixmap.write_bytes(FAKE_PNG)
+        cli.atomic_write_bytes(self.paths.icon_path("app"), FAKE_PNG, mode=0o644)
+        self.assertEqual(
+            cli._migrate_legacy_user_pixmap("app", self.paths, out=io.StringIO()),
+            (False, False),
+        )
+
+        # 3. _migrate_legacy_user_pixmap returns (False, False) when source read fails and nothing to unlink
+        self.paths.icon_path("app").unlink()
+        with mock.patch.object(Path, "read_bytes", side_effect=OSError("io fail")):
+            self.assertEqual(
+                cli._migrate_legacy_user_pixmap("app", self.paths, out=io.StringIO()),
+                (False, False),
+            )
+        cli._remove_path(legacy_ide)
+
+        # 4. _has_installed_variant returns True for a dangling current symlink without version.txt
+        self.paths.current_link("ide").parent.mkdir(parents=True, exist_ok=True)
+        os.symlink("versions/2.8.0", self.paths.current_link("ide"))
+        self.assertTrue(cli._has_installed_variant("ide", self.paths))
+        self.paths.current_link("ide").unlink()
+
+        # 5. Batched update --mode all marks cache_dirty for both up-to-date and upgraded pixmap migration
+        legacy_app = self.paths.legacy_user_dirs("app")[0]
+        legacy_app.mkdir(parents=True)
+        (legacy_app / "version.txt").write_text("2.36.0\n", encoding="utf-8")
+        self._seed_variant("ide", "2.8.0")
+        self.paths.pixmaps_dir.mkdir(parents=True, exist_ok=True)
+        (self.paths.pixmaps_dir / "antigravity.png").write_bytes(FAKE_PNG)
+        (self.paths.pixmaps_dir / "antigravity-ide.png").write_bytes(FAKE_PNG)
+
+        app_r, _ = hub_routes("2.36.0", "1", include_download=False)
+        ide_r, _ = ide_routes("2.9.0", exec_id=None)
+        urlopen, _ = make_router({**app_r, **ide_r})
+        assert self.mock_refresh_desktop_caches is not None
+        self.mock_refresh_desktop_caches.reset_mock()
+        rc_batch = cli.main(
+            ["update", "--mode", "all"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc_batch, 0)
+        self.assertEqual(self.mock_refresh_desktop_caches.call_count, 1)
 
 
 if __name__ == "__main__":

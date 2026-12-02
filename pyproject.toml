@@ -1,9 +1,8 @@
 [tool.ruff]
-line-length = 120
 target-version = "py310"
 extend-include = ["antigravity-update"]
 extend-exclude = [".git", "__pycache__", ".venv", "dist", "build"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
 ignore = ["E501", "E731"]

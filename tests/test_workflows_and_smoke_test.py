@@ -958,22 +958,32 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
 
 
 class TestUpstreamSmokeTestScript(unittest.TestCase):
-    def setUp(self) -> None:
-        self.hub_tarball = build_hub_tarball(nested_icon=True)
-        self.ide_tarball = build_ide_tarball()
-        self.ide_sha256 = hashlib.sha256(self.ide_tarball).hexdigest()
+    hub_tarball: bytes
+    ide_tarball: bytes
+    ide_sha256: str
+    hub_x64_url: str
+    hub_arm64_url: str
+    ide_x64_url: str
+    ide_arm64_url: str
 
-        self.hub_x64_url = (
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.hub_tarball = build_hub_tarball(nested_icon=True)
+        cls.ide_tarball = build_ide_tarball()
+        cls.ide_sha256 = hashlib.sha256(cls.ide_tarball).hexdigest()
+
+        cls.hub_x64_url = (
             f"{cli.HUB_DOWNLOAD_BASE}/2.40.0-1001/linux-x64/Antigravity.tar.gz"
         )
-        self.hub_arm64_url = (
+        cls.hub_arm64_url = (
             f"{cli.HUB_DOWNLOAD_BASE}/2.40.0-1001/linux-arm/Antigravity.tar.gz"
         )
-        self.ide_x64_url = (
+        cls.ide_x64_url = (
             "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/"
             "1.25.0-2002/linux-x64/Antigravity%20IDE.tar.gz"
         )
-        self.ide_arm64_url = (
+        cls.ide_arm64_url = (
             "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/"
             "1.25.0-2002/linux-arm/Antigravity%20IDE.tar.gz"
         )
@@ -996,7 +1006,9 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         omit_cl = omit_content_length_urls or set()
         hub_bytes = self.hub_tarball if hub_tarball is None else hub_tarball
         ide_bytes = self.ide_tarball if ide_tarball is None else ide_tarball
-        ide_sha = ide_sha_override or hashlib.sha256(ide_bytes).hexdigest()
+        ide_sha = ide_sha_override or (
+            self.ide_sha256 if ide_tarball is None else hashlib.sha256(ide_bytes).hexdigest()
+        )
         calls: list[tuple[str, str, str | None]] = []
         calls_lock = threading.Lock()
 
@@ -1241,9 +1253,11 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
             resp.msg = "Found"
             return resp
 
-        with mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_redirect):
-            with self.assertRaises(cli.UpdaterError) as ctx:
-                smoke_test.probe_url_reachable(cli, "https://example.com/start")
+        with (
+            mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_redirect),
+            self.assertRaises(cli.UpdaterError) as ctx,
+        ):
+            smoke_test.probe_url_reachable(cli, "https://example.com/start")
         self.assertIn("Refusing non-HTTPS URL", str(ctx.exception))
         self.assertEqual(redirect_methods, ["HEAD"])
 
@@ -1259,11 +1273,13 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
                 )
             return fake_https_redirect(_self, req)
 
-        with mock.patch.object(
-            urllib.request.HTTPSHandler, "https_open", fake_head_405_then_redirect
+        with (
+            mock.patch.object(
+                urllib.request.HTTPSHandler, "https_open", fake_head_405_then_redirect
+            ),
+            self.assertRaises(cli.UpdaterError) as fallback_ctx,
         ):
-            with self.assertRaises(cli.UpdaterError) as fallback_ctx:
-                smoke_test.probe_url_reachable(cli, "https://example.com/start")
+            smoke_test.probe_url_reachable(cli, "https://example.com/start")
         self.assertIn("Refusing non-HTTPS URL", str(fallback_ctx.exception))
 
         # Direct non-HTTPS URL and unexpected HTTP status also raise UpdaterError.
@@ -1420,6 +1436,107 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertIn("404", output)
         arm64_calls = [c for c in calls if c[1] == self.hub_arm64_url]
         self.assertEqual(arm64_calls, [("HEAD", self.hub_arm64_url, None)])
+
+    def test_load_cli_module_loads_real_cli_script(self) -> None:
+        import sys
+
+        module_name = "antigravity_update_cli"
+        previous = sys.modules.get(module_name)
+
+        def restore_module() -> None:
+            if previous is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = previous
+
+        self.addCleanup(restore_module)
+        loaded = smoke_test.load_cli_module()
+        self.assertEqual(loaded.VERSION, cli.VERSION)
+        self.assertEqual(set(loaded.VARIANTS), set(cli.VARIANTS))
+
+    def test_probe_url_reachable_error_branches(self) -> None:
+        import http.client
+
+        # 1. Non-405 HTTP error raises immediately without Range GET fallback
+        seen_methods: list[str] = []
+
+        def http_403_urlopen(req: Any, timeout: int = 30, context: Any = None) -> FakeResponse:
+            seen_methods.append(req.get_method())
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
+
+        with self.assertRaises(cli.UpdaterError) as err_403:
+            smoke_test.probe_url_reachable(
+                cli, "https://example.com/forbidden.tar.gz", urlopen=http_403_urlopen
+            )
+        self.assertIn("HTTP 403", str(err_403.exception))
+        self.assertEqual(seen_methods, ["HEAD"])
+
+        # 2. Network error on HEAD raises immediately without Range GET fallback
+        seen_methods.clear()
+
+        def urlerror_urlopen(req: Any, timeout: int = 30, context: Any = None) -> FakeResponse:
+            seen_methods.append(req.get_method())
+            raise urllib.error.URLError("dns lookup failed")
+
+        with self.assertRaises(cli.UpdaterError) as err_net:
+            smoke_test.probe_url_reachable(
+                cli, "https://example.com/neterr.tar.gz", urlopen=urlerror_urlopen
+            )
+        self.assertIn("Network error", str(err_net.exception))
+        self.assertEqual(seen_methods, ["HEAD"])
+
+        # 3. 405 HEAD -> Range GET returning unexpected status (e.g. 204) fails cleanly
+        def fallback_bad_status(req: Any, timeout: int = 30, context: Any = None) -> FakeResponse:
+            if req.get_method() == "HEAD":
+                raise urllib.error.HTTPError(
+                    req.full_url, 405, "Method Not Allowed", {}, io.BytesIO(b"")
+                )
+            return FakeResponse(b"", status=204)
+
+        with self.assertRaises(cli.UpdaterError) as err_status:
+            smoke_test.probe_url_reachable(
+                cli, "https://example.com/bad-range.tar.gz", urlopen=fallback_bad_status
+            )
+        self.assertIn("Unexpected HTTP status 204", str(err_status.exception))
+        self.assertIn("via GET", str(err_status.exception))
+
+        # 4. 405 HEAD -> Range GET read(1) raising HTTPException / OSError wraps cleanly
+        class FailingReadResp:
+            def __init__(self, exc: Exception) -> None:
+                self.status = 206
+                self._exc = exc
+
+            def read(self, _size: int = -1) -> bytes:
+                raise self._exc
+
+            def __enter__(self) -> FailingReadResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        for read_exc in (
+            http.client.IncompleteRead(b"", 1),
+            ConnectionResetError("peer reset"),
+        ):
+            with self.subTest(read_exc=type(read_exc).__name__):
+                def fallback_read_fail(
+                    req: Any,
+                    timeout: int = 30,
+                    context: Any = None,
+                    _exc: Exception = read_exc,
+                ) -> Any:
+                    if req.get_method() == "HEAD":
+                        raise urllib.error.HTTPError(
+                            req.full_url, 405, "Method Not Allowed", {}, io.BytesIO(b"")
+                        )
+                    return FailingReadResp(_exc)
+
+                with self.assertRaises(cli.UpdaterError) as err_read:
+                    smoke_test.probe_url_reachable(
+                        cli, "https://example.com/read-fail.tar.gz", urlopen=fallback_read_fail
+                    )
+                self.assertIn("via Range GET", str(err_read.exception))
 
     def test_read_only_workspace_guarantee(self) -> None:
         before = _snapshot_workspace(REPO_ROOT)
