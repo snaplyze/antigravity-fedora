@@ -85,11 +85,6 @@ smoke_test = load_smoke_test_module()
 _REAL_BUILD_PARSER = cli.build_parser
 
 
-def build_fresh_parser() -> Any:
-    """Construct an uncached ArgumentParser directly via the real `cli.build_parser`."""
-    return _REAL_BUILD_PARSER()
-
-
 @functools.lru_cache(maxsize=1)
 def get_cached_parser() -> Any:
     """Return a cached read-only ArgumentParser built by the real `cli.build_parser`."""
