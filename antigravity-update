@@ -268,7 +268,14 @@ class FileLock:
         for _ in range(16):
             try:
                 self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise UpdaterError(f"Failed to open lock {self.lock_path}: {exc}") from exc
+            try:
                 fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            except FileNotFoundError as exc:
+                if not self.lock_path.parent.exists():
+                    continue
+                raise UpdaterError(f"Failed to open lock {self.lock_path}: {exc}") from exc
             except OSError as exc:
                 raise UpdaterError(f"Failed to open lock {self.lock_path}: {exc}") from exc
 
@@ -1316,7 +1323,7 @@ def _restore_symlink(link_path: Path, prev_target: str | None) -> None:
         if link_path.is_symlink() and os.readlink(link_path) == prev_target:
             return
         atomic_symlink(prev_target, link_path)
-    else:
+    elif link_path.is_symlink():
         link_path.unlink(missing_ok=True)
 
 
@@ -1346,11 +1353,10 @@ def _swap_versioned_bundle(
     result: Any = None
     try:
         if _path_exists(target_dir):
-            candidate_backup = versions_dir / f".{version}.bak-{secrets.token_hex(4)}"
-            os.rename(target_dir, candidate_backup)
-            backup_dir = candidate_backup
-        os.rename(extracted_dir, target_dir)
+            backup_dir = versions_dir / f".{version}.bak-{secrets.token_hex(4)}"
+            os.rename(target_dir, backup_dir)
         moved_new = True
+        os.rename(extracted_dir, target_dir)
         touched_current = True
         atomic_symlink(Path("versions") / version, current_link)
         touched_bin = True
@@ -1532,11 +1538,28 @@ def _install_or_update_variant(
 
         def _integrate() -> bool:
             icon_path = paths.icon_path(variant_key)
+            desktop_path = paths.desktop_path(variant_key)
+            legacy_desktop_path = paths.applications_dir / f"{variant.short_name}-legacy.desktop"
             prev_icon = icon_path.read_bytes() if icon_path.is_file() else None
+            prev_desktop = desktop_path.read_bytes() if desktop_path.is_file() else None
+            prev_legacy = legacy_desktop_path.read_bytes() if legacy_desktop_path.is_file() else None
+            had_legacy = _path_exists(legacy_desktop_path)
             try:
                 atomic_write_bytes(icon_path, icon_bytes, mode=0o644)
                 return write_desktop_integration(variant_key, paths)
             except BaseException:
+                with contextlib.suppress(OSError):
+                    if prev_desktop is not None:
+                        if not desktop_path.is_file() or desktop_path.read_bytes() != prev_desktop:
+                            atomic_write_bytes(desktop_path, prev_desktop, mode=0o644)
+                    else:
+                        desktop_path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    if prev_legacy is not None:
+                        if not legacy_desktop_path.is_file() or legacy_desktop_path.read_bytes() != prev_legacy:
+                            atomic_write_bytes(legacy_desktop_path, prev_legacy, mode=0o644)
+                    elif not had_legacy:
+                        legacy_desktop_path.unlink(missing_ok=True)
                 with contextlib.suppress(OSError):
                     if prev_icon is not None:
                         if not icon_path.is_file() or icon_path.read_bytes() != prev_icon:
@@ -2586,17 +2609,19 @@ def main(
     args = parser.parse_args(argv)
 
     previous_handlers: list[tuple[int, Any]] = []
-    for sig_name in ("SIGTERM", "SIGHUP"):
-        sig = getattr(signal, sig_name, None)
-        if sig is None:
-            continue
-        try:
-            prev = signal.signal(sig, _handle_termination_signal)
-        except ValueError:
-            break
-        previous_handlers.append((sig, prev))
-
     try:
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                if signal.getsignal(sig) == signal.SIG_IGN:
+                    continue
+                prev = signal.signal(sig, _handle_termination_signal)
+            except ValueError:
+                break
+            previous_handlers.append((sig, prev))
+
         if args.command == "status":
             return cmd_status(resolved_paths, out=stdout)
 
@@ -2738,20 +2763,22 @@ def main(
             lock = None if args.dry_run else FileLock(resolved_paths.lock_path)
             lock_ctx = contextlib.nullcontext() if lock is None else lock
             with lock_ctx:
-                rc = uninstall_variants(
-                    targets,
-                    resolved_paths,
-                    user_only=args.user,
-                    remove_self=args.remove_self,
-                    dry_run=args.dry_run,
-                    assume_yes=args.yes,
-                    is_tty=tty,
-                    input_fn=input_fn,
-                    run_cmd=run_cmd,
-                    out=stdout,
-                )
-                if lock is not None and not _has_any_installed_variant(resolved_paths):
-                    lock.remove_on_exit = True
+                try:
+                    rc = uninstall_variants(
+                        targets,
+                        resolved_paths,
+                        user_only=args.user,
+                        remove_self=args.remove_self,
+                        dry_run=args.dry_run,
+                        assume_yes=args.yes,
+                        is_tty=tty,
+                        input_fn=input_fn,
+                        run_cmd=run_cmd,
+                        out=stdout,
+                    )
+                finally:
+                    if lock is not None and not _has_any_installed_variant(resolved_paths):
+                        lock.remove_on_exit = True
             return rc
 
         raise UpdaterError(f"Unknown command: {args.command}")

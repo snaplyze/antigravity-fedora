@@ -926,6 +926,27 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         self.assertIn(url_handler, found_without_v1)
         self.assertIn(sys_pixmap, found_without_v1)
 
+    def test_main_uninstall_removes_lock_even_when_legacy_cleanup_fails(self) -> None:
+        self._seed_variant("app")
+        self._seed_legacy_opt("app")
+
+        def fail_sudo(cmd: list[str], **_kwargs: object) -> mock.Mock:
+            return mock.Mock(returncode=1, stdout="", stderr="sudo failed")
+
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc = cli.main(
+                ["uninstall", "--app", "--yes"],
+                paths=self.paths,
+                env={},
+                is_tty=True,
+                run_cmd=fail_sudo,
+                out=io.StringIO(),
+                err=io.StringIO(),
+            )
+        self.assertEqual(rc, 1)
+        self.assertFalse(self.paths.lock_path.exists())
+        self.assertFalse(self.paths.state_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

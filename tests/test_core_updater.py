@@ -10,6 +10,7 @@ import json
 import os
 import signal
 import stat
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -630,6 +631,24 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                     pass
         self.assertNotIsInstance(ctx_mkdir.exception, cli.LockError)
 
+    def test_file_lock_retries_when_parent_vanishes_before_open(self) -> None:
+        lock_path = self.paths.lock_path
+        real_open = os.open
+        attempts = 0
+
+        def open_after_rmdir(path: os.PathLike[str] | str, flags: int, mode: int = 0o777) -> int:
+            nonlocal attempts
+            if Path(path) == lock_path and attempts == 0:
+                attempts += 1
+                lock_path.parent.rmdir()
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return real_open(path, flags, mode)
+
+        with mock.patch.object(cli.os, "open", side_effect=open_after_rmdir):
+            with cli.FileLock(lock_path):
+                self.assertTrue(lock_path.exists())
+        self.assertEqual(attempts, 1)
+
     def test_atomic_write_bytes_o_excl_mode_0600_under_umask_022_and_fchmod(self) -> None:
         old_umask = os.umask(0o022)
         self.addCleanup(os.umask, old_umask)
@@ -971,6 +990,39 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertFalse((self.paths.versions_dir("ide") / "2.9.0").exists())
         self.assertEqual(list(self.paths.staging_dir("ide").iterdir()), [])
 
+        # 4. Mid-write_desktop_integration failure (e.g. KeyboardInterrupt in _refresh_desktop_caches)
+        #    rolls back newly written .desktop AND preserved -legacy.desktop, plus icon and swap.
+        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        ide_desktop = self.paths.desktop_path("ide")
+        ide_legacy = self.paths.applications_dir / "antigravity-ide-legacy.desktop"
+        orig_legacy_content = "[Desktop Entry]\nExec=/usr/share/antigravity/ide\n"
+        ide_desktop.write_text(orig_legacy_content, encoding="utf-8")
+
+        with mock.patch.object(cli, "_refresh_desktop_caches", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.install_or_update_variant(
+                    "ide",
+                    self.paths,
+                    machine="x86_64",
+                    urlopen=urlopen_ide,
+                    disk_usage=self.ok_disk,
+                    env={},
+                    is_tty=False,
+                    out=io.StringIO(),
+                )
+        self.assertEqual(ide_desktop.read_text(encoding="utf-8"), orig_legacy_content)
+        self.assertFalse(ide_legacy.exists())
+        self.assertFalse(self.paths.icon_path("ide").exists())
+        self.assertFalse(self.paths.current_link("ide").is_symlink())
+        self.assertFalse((self.paths.versions_dir("ide") / "2.9.0").exists())
+        self.assertEqual(list(self.paths.staging_dir("ide").iterdir()), [])
+
+        # 5. _restore_symlink never deletes a regular file when prev_target is None
+        regular_file = self.root / "keep-regular-file"
+        regular_file.write_text("do not delete\n", encoding="utf-8")
+        cli._restore_symlink(regular_file, None)
+        self.assertTrue(regular_file.is_file())
+
     def test_version_txt_uses_atomic_write_and_fsync(self) -> None:
         tarball = build_hub_tarball()
         rel_json = json.dumps({"version": "2.36.0", "execution_id": "3"}).encode()
@@ -1061,6 +1113,52 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 # Lock must have been released cleanly
                 with cli.FileLock(self.paths.lock_path):
                     pass
+
+    def test_main_preserves_sig_ign_and_works_from_worker_thread(self) -> None:
+        orig_hup = signal.getsignal(signal.SIGHUP)
+        self.addCleanup(signal.signal, signal.SIGHUP, orig_hup)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+        observed_in_cmd: list[object] = []
+        real_cmd_status = cli.cmd_status
+
+        def spy_status(*args: object, **kwargs: object) -> int:
+            observed_in_cmd.append(signal.getsignal(signal.SIGHUP))
+            return real_cmd_status(*args, **kwargs)
+
+        with mock.patch.object(cli, "cmd_status", side_effect=spy_status):
+            rc = cli.main(
+                ["status"],
+                paths=self.paths,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+                err=io.StringIO(),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed_in_cmd, [signal.SIG_IGN])
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
+        # Calling main() from a worker thread handles signal.signal ValueError cleanly
+        thread_results: list[int] = []
+
+        def worker() -> None:
+            thread_results.append(
+                cli.main(
+                    ["status"],
+                    paths=self.paths,
+                    env={},
+                    is_tty=False,
+                    out=io.StringIO(),
+                    err=io.StringIO(),
+                )
+            )
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(thread_results, [0])
 
 
 class TestRunningProcessDetection(BaseUpdaterTestCase):
