@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import http.client
 import importlib.machinery
 import importlib.util
-import ssl
+import io
 import sys
 import tempfile
 import urllib.error
@@ -16,7 +18,6 @@ from typing import Any, Callable, Sequence, TextIO
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLI_PATH = REPO_ROOT / "antigravity-update"
-SUPPORTED_VARIANTS = ("app", "ide")
 
 
 def load_cli_module() -> Any:
@@ -37,36 +38,34 @@ def probe_url_reachable(
     urlopen: Callable[..., Any] = urllib.request.urlopen,
     timeout: int = 30,
 ) -> int:
-    cli.require_https(url)
-    user_agent = f"antigravity-update/{cli.VERSION}"
-    context = ssl.create_default_context()
     # Some origins reject HEAD with 405; fall back to a 1-byte Range GET.
-    attempts = (
-        ("HEAD", {"User-Agent": user_agent}, ""),
-        ("GET", {"User-Agent": user_agent, "Range": "bytes=0-0"}, " via Range GET"),
-    )
+    try:
+        with cli._open_url(url, urlopen=urlopen, timeout=timeout, method="HEAD") as resp:
+            status = getattr(resp, "status", None)
+            method = "HEAD"
+    except cli.UpdaterError as exc:
+        cause = exc.__cause__
+        if not (isinstance(cause, urllib.error.HTTPError) and cause.code == 405):
+            raise
+        with cli._open_url(
+            url,
+            urlopen=urlopen,
+            timeout=timeout,
+            method="GET",
+            extra_headers={"Range": "bytes=0-0"},
+        ) as resp:
+            status = getattr(resp, "status", None)
+            try:
+                resp.read(1)
+            except (http.client.HTTPException, OSError) as read_exc:
+                raise cli.UpdaterError(
+                    f"Network error probing {url} via Range GET: {read_exc}"
+                ) from read_exc
+            method = "GET"
 
-    for idx, (method, headers, suffix) in enumerate(attempts):
-        req = urllib.request.Request(url, headers=headers, method=method)
-        try:
-            with urlopen(req, timeout=timeout, context=context) as resp:
-                status = getattr(resp, "status", None)
-        except urllib.error.HTTPError as exc:
-            code = exc.code
-            exc.close()
-            if code == 405 and idx == 0:
-                continue
-            raise cli.UpdaterError(f"HTTP {code} probing {url}{suffix}") from exc
-        except urllib.error.URLError as exc:
-            raise cli.UpdaterError(f"Network error probing {url}{suffix}: {exc.reason}") from exc
-        except OSError as exc:
-            raise cli.UpdaterError(f"Network error probing {url}{suffix}: {exc}") from exc
-
-        if status not in (200, 206):
-            raise cli.UpdaterError(f"Unexpected HTTP status {status} probing {url} via {method}")
-        return status
-
-    raise AssertionError("unreachable")
+    if status not in (200, 206):
+        raise cli.UpdaterError(f"Unexpected HTTP status {status} probing {url} via {method}")
+    return status
 
 
 def smoke_test_variant(
@@ -76,37 +75,80 @@ def smoke_test_variant(
     resolve_only: bool = False,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
 ) -> str:
-    info_x64 = cli.resolve_upstream(variant, machine="x86_64", urlopen=urlopen)
-    info_arm64 = cli.resolve_upstream(variant, machine="aarch64", urlopen=urlopen)
-
-    arm64_status = probe_url_reachable(cli, info_arm64.url, urlopen=urlopen)
+    releases = cli.resolve_upstream_for_machines(
+        variant,
+        ("x86_64", "aarch64"),
+        urlopen=urlopen,
+    )
+    info_x64 = releases["x86_64"]
+    info_arm64 = releases["aarch64"]
 
     if resolve_only:
-        x64_status = probe_url_reachable(cli, info_x64.url, urlopen=urlopen)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            x64_future = pool.submit(probe_url_reachable, cli, info_x64.url, urlopen=urlopen)
+            arm64_future = pool.submit(probe_url_reachable, cli, info_arm64.url, urlopen=urlopen)
+            x64_status = x64_future.result()
+            arm64_status = arm64_future.result()
         return (
             f"version={info_x64.version} x86_64=HTTP {x64_status} "
             f"aarch64=HTTP {arm64_status} (resolve-only)"
         )
 
-    with tempfile.TemporaryDirectory(prefix=f"antigravity-smoke-{variant}-") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        archive_path = tmp_path / f"{variant}.tar.gz"
-        extract_dir = tmp_path / "extract"
+    def _download_and_verify_x64() -> tuple[str, int]:
+        with tempfile.TemporaryDirectory(prefix=f"antigravity-smoke-{variant}-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            archive_path = tmp_path / f"{variant}.tar.gz"
+            extract_dir = tmp_path / "extract"
 
-        digest = cli.download_and_verify(
-            info_x64.url,
-            archive_path,
-            expected_sha256=info_x64.sha256,
-            require_content_length=(variant == "app"),
-            urlopen=urlopen,
-        )
-        bundle_dir = cli.extract_tarball(archive_path, extract_dir)
-        icon_bytes = cli.extract_icon(variant, bundle_dir)
+            digest = cli.download_and_verify(
+                info_x64.url,
+                archive_path,
+                expected_sha256=info_x64.sha256,
+                require_content_length=(info_x64.sha256 is None),
+                urlopen=urlopen,
+            )
+            bundle_dir = cli.extract_tarball(archive_path, extract_dir)
+            archive_path.unlink(missing_ok=True)
+            binary_name = cli.VARIANTS[variant].binary_name
+            if not (bundle_dir / binary_name).is_file():
+                raise cli.UpdaterError(
+                    f"Extracted bundle for {variant} is missing binary {binary_name}"
+                )
+            icon_bytes = cli.extract_icon(variant, bundle_dir)
+            return digest, len(icon_bytes)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        arm64_future = pool.submit(probe_url_reachable, cli, info_arm64.url, urlopen=urlopen)
+        x64_future = pool.submit(_download_and_verify_x64)
+        arm64_status = arm64_future.result()
+        digest, icon_size = x64_future.result()
 
     return (
         f"version={info_x64.version} sha256={digest[:12]}... "
-        f"icon={len(icon_bytes)}B aarch64=HTTP {arm64_status}"
+        f"icon={icon_size}B aarch64=HTTP {arm64_status}"
     )
+
+
+def _run_variant(
+    cli_mod: Any,
+    variant: str,
+    *,
+    resolve_only: bool,
+    urlopen: Callable[..., Any],
+) -> tuple[bool, str]:
+    buf = io.StringIO()
+    try:
+        detail = smoke_test_variant(
+            cli_mod,
+            variant,
+            resolve_only=resolve_only,
+            urlopen=urlopen,
+        )
+    except Exception as exc:
+        print(f"[FAIL] {variant}: {exc}", file=buf)
+        return False, buf.getvalue()
+    print(f"[PASS] {variant}: {detail}", file=buf)
+    return True, buf.getvalue()
 
 
 def main(
@@ -116,12 +158,14 @@ def main(
     out: TextIO | None = None,
     cli: Any | None = None,
 ) -> int:
+    cli_mod = cli if cli is not None else load_cli_module()
+    supported_variants = tuple(cli_mod.VARIANTS)
     parser = argparse.ArgumentParser(
         description="Read-only smoke test for Antigravity upstream endpoints and archives."
     )
     parser.add_argument(
         "--variant",
-        choices=("all", *SUPPORTED_VARIANTS),
+        choices=("all", *supported_variants),
         default="all",
         help="Variant to test (default: all)",
     )
@@ -132,24 +176,37 @@ def main(
     )
     args = parser.parse_args(argv)
     stream = out if out is not None else sys.stdout
-    cli_mod = cli if cli is not None else load_cli_module()
 
-    variants = list(SUPPORTED_VARIANTS) if args.variant == "all" else [args.variant]
-    failures = 0
-
-    for variant in variants:
-        try:
-            detail = smoke_test_variant(
+    variants = list(supported_variants) if args.variant == "all" else [args.variant]
+    if len(variants) <= 1:
+        results = [
+            _run_variant(
                 cli_mod,
                 variant,
                 resolve_only=args.resolve_only,
                 urlopen=urlopen,
             )
-        except Exception as exc:
+            for variant in variants
+        ]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(variants))) as pool:
+            futures = [
+                pool.submit(
+                    _run_variant,
+                    cli_mod,
+                    variant,
+                    resolve_only=args.resolve_only,
+                    urlopen=urlopen,
+                )
+                for variant in variants
+            ]
+            results = [future.result() for future in futures]
+
+    failures = 0
+    for ok, output in results:
+        stream.write(output)
+        if not ok:
             failures += 1
-            print(f"[FAIL] {variant}: {exc}", file=stream)
-        else:
-            print(f"[PASS] {variant}: {detail}", file=stream)
 
     return 1 if failures else 0
 

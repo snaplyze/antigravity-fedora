@@ -466,12 +466,16 @@ def _open_url(
     urlopen: Callable[..., Any] = urllib.request.urlopen,
     timeout: int = 30,
     accept: str | None = None,
+    method: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> Any:
     require_https(url)
     headers = {"User-Agent": f"antigravity-update/{VERSION}"}
     if accept:
         headers["Accept"] = accept
-    req = urllib.request.Request(url, headers=headers)
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers, method=method)
     try:
         if urlopen is urllib.request.urlopen:
             return _get_default_opener().open(req, timeout=timeout)
@@ -613,6 +617,59 @@ def _resolve_ide_download(
     return quoted_url, raw_sha.strip().lower()
 
 
+def resolve_upstream_for_machines(
+    variant_key: str,
+    machines: Sequence[str],
+    *,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    include_download: bool = True,
+) -> dict[str, ReleaseInfo]:
+    resolved_arches = {machine: resolve_arch(machine) for machine in machines}
+    if variant_key not in ("app", "ide"):
+        raise UpdaterError(f"Unsupported variant: {variant_key}")
+    if not resolved_arches:
+        return {}
+
+    if variant_key == "app":
+        payload = http_get_json(HUB_RELEASES_URL, urlopen=urlopen)
+        ver, exec_id = _extract_release_record(payload, HUB_RELEASES_URL, require_exec_id=True)
+        if exec_id is None:
+            raise UpdaterError(f"Invalid execution_id in {HUB_RELEASES_URL}: None")
+        return {
+            machine: ReleaseInfo(
+                version=ver,
+                url=f"{HUB_DOWNLOAD_BASE}/{ver}-{exec_id}/{tar_arch}/Antigravity.tar.gz",
+                sha256=None,
+            )
+            for machine, (_api_arch, tar_arch) in resolved_arches.items()
+        }
+
+    releases_payload = http_get_json(IDE_RELEASES_URL, urlopen=urlopen)
+    ver, _ = _extract_release_record(releases_payload, IDE_RELEASES_URL, require_exec_id=False)
+    if not include_download:
+        return {
+            machine: ReleaseInfo(version=ver, url="", sha256=None)
+            for machine in resolved_arches
+        }
+    if len(resolved_arches) == 1:
+        machine, (api_arch, _tar_arch) = next(iter(resolved_arches.items()))
+        quoted_url, sha256 = _resolve_ide_download(ver, api_arch, urlopen=urlopen)
+        return {machine: ReleaseInfo(version=ver, url=quoted_url, sha256=sha256)}
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(2, len(resolved_arches))
+    ) as pool:
+        futures = {
+            machine: pool.submit(_resolve_ide_download, ver, api_arch, urlopen=urlopen)
+            for machine, (api_arch, _tar_arch) in resolved_arches.items()
+        }
+        results: dict[str, ReleaseInfo] = {}
+        for machine in resolved_arches:
+            quoted_url, sha256 = futures[machine].result()
+            results[machine] = ReleaseInfo(version=ver, url=quoted_url, sha256=sha256)
+        return results
+
+
 def resolve_upstream(
     variant_key: str,
     *,
@@ -620,24 +677,13 @@ def resolve_upstream(
     urlopen: Callable[..., Any] = urllib.request.urlopen,
     include_download: bool = True,
 ) -> ReleaseInfo:
-    api_arch, tar_arch = resolve_arch(machine)
-    if variant_key == "app":
-        payload = http_get_json(HUB_RELEASES_URL, urlopen=urlopen)
-        ver, exec_id = _extract_release_record(payload, HUB_RELEASES_URL, require_exec_id=True)
-        if exec_id is None:
-            raise UpdaterError(f"Invalid execution_id in {HUB_RELEASES_URL}: None")
-        url = f"{HUB_DOWNLOAD_BASE}/{ver}-{exec_id}/{tar_arch}/Antigravity.tar.gz"
-        return ReleaseInfo(version=ver, url=url, sha256=None)
-
-    if variant_key == "ide":
-        releases_payload = http_get_json(IDE_RELEASES_URL, urlopen=urlopen)
-        ver, _ = _extract_release_record(releases_payload, IDE_RELEASES_URL, require_exec_id=False)
-        if not include_download:
-            return ReleaseInfo(version=ver, url="", sha256=None)
-        quoted_url, sha256 = _resolve_ide_download(ver, api_arch, urlopen=urlopen)
-        return ReleaseInfo(version=ver, url=quoted_url, sha256=sha256)
-
-    raise UpdaterError(f"Unsupported variant: {variant_key}")
+    arch = platform.machine() if machine is None else machine
+    return resolve_upstream_for_machines(
+        variant_key,
+        (arch,),
+        urlopen=urlopen,
+        include_download=include_download,
+    )[arch]
 
 
 def _resolve_upstreams(
