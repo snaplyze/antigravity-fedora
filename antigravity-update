@@ -500,7 +500,7 @@ def http_get_json(
         raw = _read_bounded(resp, max_bytes, f"JSON response from {url}")
     try:
         return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise UpdaterError(f"Malformed JSON response from {url}: {exc}") from exc
 
 
@@ -2398,13 +2398,15 @@ def cmd_background_check(
         return 0
 
     try:
-        with FileLock(paths.lock_path):
+        with FileLock(paths.lock_path) as lock:
             installed: dict[str, str] = {}
             for key in VARIANTS:
                 ver, _ = get_installed_version(key, paths)
                 if ver is not None:
                     installed[key] = ver
             if not installed:
+                if not _has_any_installed_variant(paths):
+                    lock.remove_on_exit = True
                 return 0
 
             config = load_config(paths)
@@ -2992,17 +2994,22 @@ def main(
             else:
                 explicit_target = normalize_variant(args.mode)
 
-            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
+            lock = None if args.dry_run else FileLock(resolved_paths.lock_path)
+            lock_ctx = contextlib.nullcontext() if lock is None else lock
             with lock_ctx:
                 if explicit_target is None:
                     targets = [
                         key for key in VARIANTS if get_installed_version(key, resolved_paths)[0] is not None
                     ]
                     if not targets:
+                        if lock is not None and not _has_any_installed_variant(resolved_paths):
+                            lock.remove_on_exit = True
                         print("No Antigravity variants are currently installed.", file=stdout)
                         return 0
                 else:
                     if get_installed_version(explicit_target, resolved_paths)[0] is None:
+                        if lock is not None and not _has_any_installed_variant(resolved_paths):
+                            lock.remove_on_exit = True
                         raise UpdaterError(
                             f"{VARIANTS[explicit_target].pretty_name} is not installed. "
                             f"Run 'antigravity-update install --mode {explicit_target}' to install it."

@@ -408,6 +408,27 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         self.assertIn("--force", out_custom.getvalue())
         self.assertEqual(seen, [cli.IDE_RELEASES_URL])
 
+        # Deferred running-process IDE update skips IDE_UPDATE_API_TMPL
+        (self.paths.versions_dir("ide") / "2.9.0" / "version.txt").write_text("2.8.0\n", encoding="utf-8")
+        pdir = self.proc_root / "7171"
+        pdir.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(self.paths.versions_dir("ide") / "2.9.0" / "antigravity"), pdir / "exe")
+        seen.clear()
+        rc_defer, completed_defer = cli._install_or_update_variant(
+            "ide",
+            self.paths,
+            defer_if_running=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            out=io.StringIO(),
+        )
+        self.assertEqual((rc_defer, completed_defer), (0, False))
+        self.assertEqual(seen, [cli.IDE_RELEASES_URL])
+        self.assertNotIn(api_url, seen)
+
         # --dry-run on a planned IDE update STILL validates IDE_UPDATE_API_TMPL
         (self.paths.versions_dir("ide") / "2.9.0" / "version.txt").write_text("2.8.0\n", encoding="utf-8")
         seen.clear()
@@ -918,6 +939,12 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
                             _e, headers={"Content-Length": "100"}
                         ),
                     )
+
+        # 2b. Unquoted >4300-digit JSON integer raises UpdaterError (not raw ValueError)
+        huge_int_json = (b'{"version": "2.36.0", "execution_id": ' + b"9" * 4500 + b"}")
+        urlopen_huge_int, _ = make_router({"https://example.com/huge": (huge_int_json, None)})
+        with self.assertRaises(cli.UpdaterError):
+            cli.http_get_json("https://example.com/huge", urlopen=urlopen_huge_int)
 
         # 3. Unicode digits, 4500-digit versions, and >32-digit execution_id fail cleanly with UpdaterError
         for bad_ver in ("٢.٣.٤", f"{'9' * 4500}.0.0", "1234567890.0.0"):
@@ -2573,10 +2600,9 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn(f"install --mode {canonical}", err.getvalue())
                 self.assertEqual(seen, [])
+                self.assertFalse(self.paths.lock_path.exists())
 
         # Dry-run on uninstalled explicit variant fails cleanly without creating lock
-        if self.paths.lock_path.exists():
-            self.paths.lock_path.unlink()
         err_dry = io.StringIO()
         rc_dry = cli.main(
             ["update", "--mode", "ide", "--dry-run"],
