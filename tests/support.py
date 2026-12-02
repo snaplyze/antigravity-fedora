@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -62,7 +63,7 @@ def _load_source_module(module_name: str, path: Path) -> Any:
     sys.modules[module_name] = module
     try:
         loader.exec_module(module)
-    except Exception:
+    except BaseException:
         sys.modules.pop(module_name, None)
         raise
     return module
@@ -290,7 +291,7 @@ class ShimTestCase(unittest.TestCase):
                 resolved = sys.executable
             if resolved is None:
                 raise RuntimeError(f"Required system command not found in PATH: {cmd}")
-            (self.sysbin / cmd).symlink_to(resolved)
+            (self.sysbin / cmd).symlink_to(os.path.abspath(resolved))
 
     def run_shim(
         self,

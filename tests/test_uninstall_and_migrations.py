@@ -81,6 +81,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 is_tty=False,
                 run_cmd=fake_run,
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc, 0)
         self.assertFalse(self.paths.variant_root("app").exists())
@@ -97,6 +98,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 is_tty=False,
                 run_cmd=fake_run,
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc_ide, 0)
         self.assertFalse(self.paths.variant_root("ide").exists())
@@ -112,6 +114,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 is_tty=False,
                 run_cmd=fake_run,
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc_both, 0)
         self.assertFalse(self.paths.variant_root("app").exists())
@@ -130,6 +133,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 is_tty=True,
                 input_fn=lambda _p: "1",
                 out=out1,
+                env={},
             )
         self.assertEqual(rc1, 0)
         self.assertFalse(self.paths.variant_root("app").exists())
@@ -149,6 +153,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 is_tty=True,
                 input_fn=lambda _p: "2",
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc2, 0)
         self.assertFalse(self.paths.variant_root("ide").exists())
@@ -163,6 +168,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 is_tty=True,
                 input_fn=lambda _p: "3",
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc3, 0)
         self.assertFalse(self.paths.variant_root("app").exists())
@@ -177,6 +183,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
             input_fn=lambda _p: "9",
             out=io.StringIO(),
             err=err,
+            env={},
         )
         self.assertEqual(rc_bad, 1)
         self.assertIn("Invalid selection", err.getvalue())
@@ -202,6 +209,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
             is_tty=False,
             run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             out=out,
+            env={},
         )
         self.assertEqual(rc_empty, 0)
         self.assertEqual(recorded, [])
@@ -220,6 +228,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 paths=self.paths,
                 is_tty=False,
                 out=out,
+                env={},
             )
         self.assertEqual(rc, 0)
         mock_kill.assert_not_called()
@@ -254,6 +263,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
                 is_tty=True,
                 run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
                 out=out,
+                env={},
             )
         self.assertEqual(rc, 0)
         self.assertEqual(recorded, [])
@@ -296,6 +306,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
                 is_tty=False,
                 run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
                 out=out,
+                env={},
             )
             self.assertEqual(rc, 0)
             self.assertEqual(recorded, [])
@@ -315,6 +326,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
             input_fn=lambda _p: "n",
             run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             out=io.StringIO(),
+            env={},
         )
         self.assertEqual(rc_no, 0)
         self.assertEqual(recorded, [])
@@ -327,6 +339,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
             input_fn=lambda _p: "y",
             run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             out=io.StringIO(),
+            env={},
         )
         self.assertEqual(rc_yes, 0)
         self.assertEqual(len(recorded), 2)
@@ -343,6 +356,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
             run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
             out=io.StringIO(),
             err=err,
+            env={},
         )
         self.assertEqual(rc_fail, 1)
         self.assertIn("Legacy system cleanup failed", err.getvalue())
@@ -360,6 +374,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
             run_cmd=raise_fnf,
             out=io.StringIO(),
             err=err_missing,
+            env={},
         )
         self.assertEqual(rc_fnf, 1)
         self.assertIn("sudo", err_missing.getvalue())
@@ -393,6 +408,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
                 paths=self.paths,
                 is_tty=False,
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc1, 0)
         self.assertTrue(self.paths.state_dir.is_dir())
@@ -407,6 +423,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
                 paths=self.paths,
                 is_tty=False,
                 out=out,
+                env={},
             )
         self.assertEqual(rc2, 0)
         self.assertFalse(self.paths.state_dir.exists())
@@ -426,6 +443,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
                 paths=self.paths,
                 is_tty=False,
                 out=io.StringIO(),
+                env={},
             )
             self.assertEqual(rc_dry, 0)
             self.assertTrue(self.paths.cli_bin_path.is_file())
@@ -437,6 +455,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
                     paths=self.paths,
                     is_tty=False,
                     out=io.StringIO(),
+                    env={},
                 )
             self.assertEqual(rc, 0)
             self.assertFalse(self.paths.cli_bin_path.exists())
@@ -452,6 +471,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
                 paths=self.paths,
                 is_tty=False,
                 out=out,
+                env={},
             )
         self.assertEqual(rc, 0)
         self.assertNotIn("was kept. Pass --self or --purge", out.getvalue())
@@ -462,6 +482,7 @@ class TestStateCleanupAndSelfPurge(BaseMigrationTestCase):
             paths=self.paths,
             is_tty=False,
             out=out_empty,
+            env={},
         )
         self.assertEqual(rc_empty, 0)
         self.assertNotIn("was kept", out_empty.getvalue())

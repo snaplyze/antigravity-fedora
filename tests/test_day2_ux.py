@@ -222,6 +222,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
                 is_tty=False,
                 run_cmd=fake_run,
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc_partial, 0)
         self.assertTrue(self.paths.timer_unit_path.is_file())
@@ -237,6 +238,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
                 is_tty=False,
                 run_cmd=fake_run,
                 out=out_dry,
+                env={},
             )
         self.assertEqual(rc_dry, 0)
         self.assertIn("[dry-run] Would disable and remove systemd user timer.", out_dry.getvalue())
@@ -251,6 +253,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
                 is_tty=False,
                 run_cmd=fake_run,
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc_last, 0)
         self.assertFalse(self.paths.timer_unit_path.exists())
@@ -273,6 +276,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
                 is_tty=False,
                 run_cmd=fake_run,
                 out=io.StringIO(),
+                env={},
             )
         self.assertEqual(rc_empty, 0)
         self.assertEqual(recorded, [])
@@ -293,6 +297,8 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
             paths=self.paths,
             run_cmd=fake_run,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc_en, 0)
         self.assertTrue(cli.load_config(self.paths)["timer_enabled"])
@@ -304,6 +310,8 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
             paths=self.paths,
             run_cmd=fake_run,
             out=out_tstatus,
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc_ts, 0)
         self.assertIn("Unit files: installed", out_tstatus.getvalue())
@@ -311,7 +319,7 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
         self.assertIn("Active: active", out_tstatus.getvalue())
 
         out_status = io.StringIO()
-        rc_s = cli.main(["status"], paths=self.paths, out=out_status)
+        rc_s = cli.main(["status"], paths=self.paths, out=out_status, env={}, is_tty=False)
         self.assertEqual(rc_s, 0)
         self.assertIn("Auto-update: disabled", out_status.getvalue())
         self.assertIn("Background timer: installed", out_status.getvalue())
@@ -321,6 +329,8 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
             paths=self.paths,
             run_cmd=fake_run,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc_dis, 0)
         self.assertFalse(cli.load_config(self.paths)["timer_enabled"])
@@ -349,6 +359,8 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
             urlopen=fail_urlopen,
             run_cmd=offline_run,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc, 0)
         self.assertFalse(called_http)
@@ -369,6 +381,8 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
             urlopen=urlopen,
             run_cmd=online_run,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc, 0)
         self.assertIn(cli.HUB_RELEASES_URL, seen)
@@ -385,6 +399,8 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
             machine="x86_64",
             urlopen=network_fail,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc, 0)
 
@@ -403,6 +419,8 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
             paths=self.paths,
             run_cmd=fail_run,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc_none, 0)
         self.assertFalse(called)
@@ -416,6 +434,8 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
                 paths=self.paths,
                 urlopen=fail_run,
                 out=io.StringIO(),
+                env={},
+                is_tty=False,
             )
         self.assertEqual(rc_locked, 0)
 
@@ -443,6 +463,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             run_cmd=fake_run,
             which=fake_which,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc1, 0)
         self.assertEqual(len(recorded), 2)
@@ -469,6 +491,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             run_cmd=fake_run,
             which=fake_which,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc2, 0)
         self.assertEqual(recorded, [])
@@ -484,6 +508,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             run_cmd=fake_run,
             which=fake_which,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc3, 0)
         self.assertEqual(len(recorded), 2)
@@ -530,6 +556,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             run_cmd=fake_run,
             which=fake_which_all,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc, 0)
         systemd_cmd = recorded[-1]
@@ -551,6 +579,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             run_cmd=fake_run,
             which=fake_which_no_sr,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc_fb, 0)
         self.assertEqual(len(recorded), 1)
@@ -579,6 +609,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             run_cmd=failing_sr_run,
             which=fake_which_all,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc_sr_fail, 0)
         self.assertEqual(recorded[-1][0], "notify-send")
@@ -610,6 +642,8 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
             run_cmd=fake_run,
             which=lambda _name: None,
             out=io.StringIO(),
+            env={},
+            is_tty=False,
         )
         self.assertEqual(rc_none, 0)
         self.assertEqual(recorded, [])
@@ -820,21 +854,21 @@ class TestNotifyWaitTerminalAndDesktopAction(BaseDay2TestCase):
 class TestOptInAutoUpdate(BaseDay2TestCase):
     def test_config_defaults_and_toggle_atomic_write(self) -> None:
         out_show = io.StringIO()
-        rc = cli.main(["config", "--show"], paths=self.paths, out=out_show)
+        rc = cli.main(["config", "--show"], paths=self.paths, out=out_show, env={}, is_tty=False)
         self.assertEqual(rc, 0)
         parsed = json.loads(out_show.getvalue())
         self.assertEqual(parsed, {"timer_enabled": True, "auto_update": False})
         self.assertFalse(self.paths.config_path.exists())
 
         out_on = io.StringIO()
-        rc_on = cli.main(["config", "--auto-update", "on"], paths=self.paths, out=out_on)
+        rc_on = cli.main(["config", "--auto-update", "on"], paths=self.paths, out=out_on, env={}, is_tty=False)
         self.assertEqual(rc_on, 0)
         self.assertIn("Auto-update enabled.", out_on.getvalue())
         self.assertTrue(cli.load_config(self.paths)["auto_update"])
         self.assertEqual(stat.S_IMODE(self.paths.config_path.stat().st_mode), 0o600)
 
         out_off = io.StringIO()
-        rc_off = cli.main(["config", "--auto-update", "off"], paths=self.paths, out=out_off)
+        rc_off = cli.main(["config", "--auto-update", "off"], paths=self.paths, out=out_off, env={}, is_tty=False)
         self.assertEqual(rc_off, 0)
         self.assertFalse(cli.load_config(self.paths)["auto_update"])
 

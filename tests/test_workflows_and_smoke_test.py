@@ -148,22 +148,98 @@ def _has_unittest_discover(scripts: str) -> bool:
     return False
 
 
-def _has_lint_suite(scripts: str) -> bool:
+def _parse_makefile_targets(makefile_path: Path) -> dict[str, tuple[list[str], list[str]]]:
+    targets: dict[str, tuple[list[str], list[str]]] = {}
+    variables: dict[str, str] = {"PYTHON": "python3"}
+    current_target: str | None = None
+    for raw_line in makefile_path.read_text(encoding="utf-8").splitlines():
+        if raw_line.startswith("\t") and current_target is not None:
+            cmd = raw_line.lstrip("\t").strip()
+            for var, val in variables.items():
+                cmd = cmd.replace(f"$({var})", val).replace(f"${{{var}}}", val)
+            targets[current_target][1].append(cmd)
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            current_target = None
+            continue
+        var_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\?=|:=|=)\s*(.+)$", stripped)
+        if var_match and ":" not in stripped.split("=", 1)[0]:
+            variables[var_match.group(1)] = var_match.group(2).strip()
+            current_target = None
+            continue
+        target_match = re.match(r"^([A-Za-z0-9_.-]+)\s*:(.*)$", stripped)
+        if target_match and target_match.group(1) != ".PHONY":
+            name = target_match.group(1)
+            prereqs = target_match.group(2).split()
+            targets[name] = (prereqs, [])
+            current_target = name
+        else:
+            current_target = None
+    return targets
+
+
+def _expand_make_recipes(scripts: str) -> str:
     cleaned = _non_comment_lines(scripts)
-    if re.search(r"\bmake\s+lint\b", cleaned):
-        return True
+    makefile = REPO_ROOT / "Makefile"
+    if not makefile.is_file():
+        return cleaned
+    targets = _parse_makefile_targets(makefile)
+
+    def collect(target: str, seen: set[str]) -> list[str]:
+        if target in seen or target not in targets:
+            return []
+        seen.add(target)
+        prereqs, cmds = targets[target]
+        expanded: list[str] = []
+        for prereq in prereqs:
+            expanded.extend(collect(prereq, seen))
+        expanded.extend(cmds)
+        return expanded
+
+    extra_lines: list[str] = []
+    for line in cleaned.splitlines():
+        for match in re.finditer(r"\bmake\b([^\n;&|]*)", line):
+            tokens = match.group(1).split()
+            for token in tokens:
+                if token.startswith("-") or "=" in token:
+                    continue
+                extra_lines.extend(collect(token, set()))
+    if not extra_lines:
+        return cleaned
+    return cleaned + "\n" + "\n".join(extra_lines)
+
+
+def _has_lint_suite(scripts: str) -> bool:
+    expanded = _expand_make_recipes(scripts)
     return (
-        bool(re.search(r"\bruff\s+check\b", cleaned))
-        and _runs_tool_on_shims(cleaned, r"\bbash\s+-n\b")
-        and _runs_tool_on_shims(cleaned, r"\bshellcheck\b")
+        bool(re.search(r"\bruff\s+check\b", expanded))
+        and _runs_tool_on_shims(expanded, r"\bbash\s+-n\b")
+        and _runs_tool_on_shims(
+            expanded,
+            r"\bshellcheck\b(?!.*(?:-S|--severity)(?:\s+|=)error\b)",
+        )
     )
 
 
 def _has_test_suite(scripts: str) -> bool:
-    cleaned = _non_comment_lines(scripts)
-    if re.search(r"\bmake\s+test\b", cleaned):
-        return True
-    return _has_py_compile(cleaned) and _has_unittest_discover(cleaned)
+    expanded = _expand_make_recipes(scripts)
+    return _has_py_compile(expanded) and _has_unittest_discover(expanded)
+
+
+def _job_transitive_needs(jobs: dict[str, Any], job_name: str) -> set[str]:
+    result: set[str] = set()
+    stack = [job_name]
+    while stack:
+        current = stack.pop()
+        raw_needs = jobs.get(current, {}).get("needs", [])
+        if isinstance(raw_needs, str):
+            raw_needs = [raw_needs]
+        for dep in raw_needs:
+            if dep not in result:
+                result.add(dep)
+                stack.append(dep)
+    return result
 
 
 def _snapshot_workspace(root: Path) -> dict[str, tuple[int, int, int, str | None]]:
@@ -219,7 +295,7 @@ class TestWorkflowDefinitions(unittest.TestCase):
 
         has_contents_write = False
         all_steps: list[dict[str, Any]] = []
-        publish_matches: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        publish_matches: list[tuple[str, dict[str, Any], int, dict[str, Any]]] = []
 
         for job_name, job in jobs.items():
             perms = _effective_job_permissions(wf, job)
@@ -245,9 +321,10 @@ class TestWorkflowDefinitions(unittest.TestCase):
 
             steps = job.get("steps", [])
             all_steps.extend(steps)
-            for step in steps:
-                if "gh release create" in (step.get("run") or ""):
-                    publish_matches.append((job_name, job, step))
+            for idx, step in enumerate(steps):
+                run_clean = _non_comment_lines(step.get("run") or "")
+                if "gh release create" in run_clean:
+                    publish_matches.append((job_name, job, idx, step))
 
         self.assertTrue(has_contents_write, "At least one release job must have contents: write")
         self.assertTrue(_uses_action(all_steps, "actions/checkout"))
@@ -261,25 +338,55 @@ class TestWorkflowDefinitions(unittest.TestCase):
             "GITHUB_REF_NAME" in all_runs or "github.ref_name" in all_runs,
             "Release workflow must validate the pushed git tag against VERSION",
         )
+        self.assertRegex(
+            all_runs,
+            r"\^v(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\$",
+            "Release workflow must strictly validate vX.Y.Z tag format",
+        )
         self.assertTrue(
-            bool(re.search(r"\bmake\s+check\b", all_runs))
-            or (_has_lint_suite(all_runs) and _has_test_suite(all_runs)),
+            _has_lint_suite(all_runs) and _has_test_suite(all_runs),
             "Release workflow must run pre-release lint and test checks",
         )
-        self.assertRegex(all_runs, r"\bsha256sum\s+antigravity-update\s*>\s*SHA256SUMS\b")
+        self.assertRegex(all_runs, r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*>\s*SHA256SUMS\b")
         self.assertRegex(all_runs, r"\bsha256sum\s+-c\s+--strict\s+SHA256SUMS\b")
 
         self.assertEqual(len(publish_matches), 1, "Expected a single gh release create step")
-        pub_job_name, pub_job, publish_step = publish_matches[0]
+        pub_job_name, pub_job, pub_step_idx, publish_step = publish_matches[0]
         pub_perms = _effective_job_permissions(wf, pub_job)
         assert pub_perms is not None
         self.assertEqual(pub_perms.get("contents"), "write", pub_job_name)
         pub_env = _effective_step_env(wf, pub_job, publish_step)
         self.assertEqual(pub_env.get("GH_TOKEN"), "${{ secrets.GITHUB_TOKEN }}")
-        pub_run = publish_step["run"]
+        pub_run = _non_comment_lines(publish_step["run"])
         self.assertIn("--verify-tag", pub_run)
         self.assertIn("dist/antigravity-update", pub_run)
         self.assertIn("dist/SHA256SUMS", pub_run)
+
+        needed_jobs = _job_transitive_needs(jobs, pub_job_name)
+        prior_runs = "\n".join(
+            _non_comment_lines(step["run"])
+            for dep_name in needed_jobs
+            for step in jobs[dep_name].get("steps", [])
+            if isinstance(step.get("run"), str)
+        ) + "\n" + "\n".join(
+            _non_comment_lines(step["run"])
+            for step in pub_job.get("steps", [])[:pub_step_idx]
+            if isinstance(step.get("run"), str)
+        )
+        self.assertTrue(
+            _has_lint_suite(prior_runs) and _has_test_suite(prior_runs),
+            "Pre-release checks must run before gh release create",
+        )
+        self.assertRegex(
+            prior_runs,
+            r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*>\s*SHA256SUMS\b",
+            "SHA256SUMS must be generated before gh release create",
+        )
+        self.assertRegex(
+            prior_runs,
+            r"\^v(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\$",
+            "Tag format validation must run before gh release create",
+        )
 
     def test_upstream_smoke_test_workflow_structure_and_permissions(self) -> None:
         wf = _load_workflow(SMOKE_WORKFLOW)
@@ -314,13 +421,13 @@ class TestWorkflowDefinitions(unittest.TestCase):
         smoke_steps = [
             step
             for step in steps
-            if ".github/scripts/upstream-smoke-test.py" in (step.get("run") or "")
+            if ".github/scripts/upstream-smoke-test.py" in _non_comment_lines(step.get("run") or "")
         ]
         self.assertEqual(len(smoke_steps), 1)
         smoke_step = smoke_steps[0]
         smoke_env = _effective_step_env(wf, job, smoke_step)
         self.assertEqual(smoke_env.get("RESOLVE_ONLY"), "${{ inputs.resolve_only }}")
-        self.assertIn("--resolve-only", smoke_step["run"])
+        self.assertIn("--resolve-only", _non_comment_lines(smoke_step["run"]))
 
     def test_ci_workflow_runs_tests_and_lint(self) -> None:
         wf = _load_workflow(CI_WORKFLOW)
