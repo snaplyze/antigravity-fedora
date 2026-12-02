@@ -11,7 +11,7 @@ Options:
   --app, --agent   Uninstall Antigravity 2.0
   --ide            Uninstall Antigravity IDE
   --both           Uninstall both
-  --user           Only remove files under ~/.local
+  --user           Only remove user-local files (skip legacy /opt and system paths)
   --self, --purge  Also remove antigravity-update
   --dry-run        Preview actions without making changes
   -y, --yes        Accept prompts automatically
@@ -40,10 +40,36 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
+REPO="${ANTIGRAVITY_RELEASE_REPO:-snaplyze/antigravity-fedora}"
+repo_re='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+if [[ ! "$REPO" =~ $repo_re ]]; then
+    echo "Error: Invalid ANTIGRAVITY_RELEASE_REPO '${REPO}'. Expected 'owner/repo'." >&2
+    exit 1
+fi
+owner="${REPO%%/*}"
+repo_name="${REPO#*/}"
+if [[ "$owner" == "." || "$owner" == ".." || "$repo_name" == "." || "$repo_name" == ".." ]]; then
+    echo "Error: Invalid ANTIGRAVITY_RELEASE_REPO '${REPO}'. Path traversal segments are not allowed." >&2
+    exit 1
+fi
+
+BASE_URL=""
+if [[ -n "${ANTIGRAVITY_RELEASE_BASE_URL:-}" ]]; then
+    BASE_URL="${ANTIGRAVITY_RELEASE_BASE_URL}"
+    while [[ "$BASE_URL" == */ ]]; do
+        BASE_URL="${BASE_URL%/}"
+    done
+    base_url_re='^https://[^[:space:]/]+(/[^[:space:]]*)?$'
+    if [[ ! "$BASE_URL" =~ $base_url_re ]]; then
+        echo "Error: ANTIGRAVITY_RELEASE_BASE_URL must be a valid https:// URL without spaces." >&2
+        exit 1
+    fi
+fi
+
 TMP_DIR=""
 cleanup() {
     if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
-        rm -rf "$TMP_DIR"
+        rm -rf -- "$TMP_DIR"
     fi
 }
 trap cleanup EXIT
@@ -56,13 +82,17 @@ if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
 fi
 
 CLI_PATH=""
-if [[ -f "$HOME/.local/bin/antigravity-update" ]]; then
-    CLI_PATH="$HOME/.local/bin/antigravity-update"
-elif [[ -z "${ANTIGRAVITY_RELEASE_BASE_URL:-}" && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/antigravity-update" ]]; then
-    CLI_PATH="$SCRIPT_DIR/antigravity-update"
-elif command -v antigravity-update >/dev/null 2>&1; then
-    CLI_PATH="$(command -v antigravity-update)"
-else
+if [[ -z "${ANTIGRAVITY_RELEASE_BASE_URL:-}" ]]; then
+    if [[ -f "$HOME/.local/bin/antigravity-update" ]]; then
+        CLI_PATH="$HOME/.local/bin/antigravity-update"
+    elif [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/antigravity-update" ]]; then
+        CLI_PATH="$SCRIPT_DIR/antigravity-update"
+    elif command -v antigravity-update >/dev/null 2>&1; then
+        CLI_PATH="$(command -v antigravity-update)"
+    fi
+fi
+
+if [[ -z "$CLI_PATH" ]]; then
     for tool in curl sha256sum; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             echo "Error: Required tool '${tool}' is missing." >&2
@@ -70,13 +100,42 @@ else
         fi
     done
 
-    REPO="${ANTIGRAVITY_RELEASE_REPO:-snaplyze/antigravity-fedora}"
-    BASE_URL="${ANTIGRAVITY_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/latest/download}"
-    BASE_URL="${BASE_URL%/}"
+    curl_opts=(
+        -fsSL
+        --proto '=https'
+        --proto-redir '=https'
+        --tlsv1.2
+        --connect-timeout 15
+        --max-time 120
+        --max-filesize 10485760
+    )
+
+    if [[ -z "$BASE_URL" ]]; then
+        latest_url="https://github.com/${REPO}/releases/latest"
+        effective_url="$(curl "${curl_opts[@]}" -o /dev/null -w '%{url_effective}' -- "$latest_url")"
+        effective_url="${effective_url%%#*}"
+        effective_url="${effective_url%%\?*}"
+        while [[ "$effective_url" == */ ]]; do
+            effective_url="${effective_url%/}"
+        done
+        tag_re='^https://[^[:space:]/]+/[^[:space:]/]+/[^[:space:]/]+/releases/tag/([^[:space:]/]+)$'
+        if [[ ! "$effective_url" =~ $tag_re ]]; then
+            echo "Error: Could not resolve latest release tag from ${latest_url} (got '${effective_url}')." >&2
+            exit 1
+        fi
+        tag="${BASH_REMATCH[1]}"
+        if [[ "$tag" == "." || "$tag" == ".." ]]; then
+            echo "Error: Resolved release tag '${tag}' is invalid." >&2
+            exit 1
+        fi
+        BASE_URL="${effective_url%/releases/tag/*}/releases/download/${tag}"
+    fi
 
     TMP_DIR="$(mktemp -d)"
-    curl -fsSL "${BASE_URL}/antigravity-update" -o "$TMP_DIR/antigravity-update"
-    curl -fsSL "${BASE_URL}/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS"
+    curl "${curl_opts[@]}" --fail-early \
+        -o "$TMP_DIR/antigravity-update" \
+        -o "$TMP_DIR/SHA256SUMS" \
+        -- "${BASE_URL}/antigravity-update" "${BASE_URL}/SHA256SUMS"
 
     checksum_line="$(grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?antigravity-update$' "$TMP_DIR/SHA256SUMS" | head -n 1 || true)"
     if [[ -z "$checksum_line" ]]; then
@@ -84,12 +143,12 @@ else
         exit 1
     fi
 
-    if ! printf '%s\n' "$checksum_line" | (cd "$TMP_DIR" && sha256sum -c --status -); then
+    if ! printf '%s\n' "$checksum_line" | (cd "$TMP_DIR" && sha256sum -c --strict --status -); then
         echo "Error: SHA-256 verification failed for downloaded antigravity-update." >&2
         exit 1
     fi
 
-    chmod 0755 "$TMP_DIR/antigravity-update"
+    chmod 0755 -- "$TMP_DIR/antigravity-update"
     CLI_PATH="$TMP_DIR/antigravity-update"
 fi
 
