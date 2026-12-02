@@ -952,24 +952,56 @@ def _write_fd_all(fd: int, data: bytes) -> None:
 
 
 class _BoundedTarStream:
-    """Wrap a decompressed tar stream to cap single-read metadata and total stream bytes."""
+    """Wrap a decompressed tar stream with strict metadata, total-byte, and forward-seek caps."""
 
     def __init__(
         self,
         raw: Any,
         *,
         max_stream_bytes: int,
-        max_single_read: int,
+        max_member_meta_bytes: int,
+        max_total_meta_bytes: int,
         archive_name: str,
     ) -> None:
         self._raw = raw
         self._max_stream_bytes = max_stream_bytes
-        self._max_single_read = max_single_read
+        self._max_member_meta_bytes = max_member_meta_bytes
+        self._max_total_meta_bytes = max_total_meta_bytes
         self._archive_name = archive_name
         self._pos = 0
+        self._in_payload = False
+        self._member_meta_bytes = 0
+        self._total_meta_bytes = 0
 
     def tell(self) -> int:
         return self._pos
+
+    def reset_member_metadata(self) -> None:
+        self._member_meta_bytes = 0
+
+    @contextlib.contextmanager
+    def payload_reads(self) -> Any:
+        self._in_payload = True
+        try:
+            yield
+        finally:
+            self._in_payload = False
+
+    def _charge_metadata(self, count: int) -> None:
+        if count <= 0:
+            return
+        self._member_meta_bytes += count
+        self._total_meta_bytes += count
+        if self._member_meta_bytes > self._max_member_meta_bytes:
+            raise UpdaterError(
+                f"Archive {self._archive_name} metadata exceeds maximum allowed size "
+                f"({self._max_member_meta_bytes} bytes)"
+            )
+        if self._total_meta_bytes > self._max_total_meta_bytes:
+            raise UpdaterError(
+                f"Archive {self._archive_name} cumulative metadata exceeds maximum allowed size "
+                f"({self._max_total_meta_bytes} bytes)"
+            )
 
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
@@ -978,26 +1010,42 @@ class _BoundedTarStream:
             )
         if size == 0:
             return b""
-        if size > self._max_single_read:
+
+        remaining_stream = self._max_stream_bytes - self._pos
+        if remaining_stream < 0:
             raise UpdaterError(
-                f"Archive {self._archive_name} metadata exceeds maximum allowed size "
-                f"({self._max_single_read} bytes)"
+                f"Archive {self._archive_name} exceeds maximum uncompressed stream size"
             )
-        if self._pos + size > self._max_stream_bytes:
-            allowed = self._max_stream_bytes - self._pos
-            if allowed < 0:
+
+        if not self._in_payload:
+            remaining_member_meta = self._max_member_meta_bytes - self._member_meta_bytes
+            remaining_total_meta = self._max_total_meta_bytes - self._total_meta_bytes
+            if remaining_member_meta < 0 or remaining_total_meta < 0:
                 raise UpdaterError(
-                    f"Archive {self._archive_name} exceeds maximum uncompressed stream size"
+                    f"Archive {self._archive_name} metadata exceeds maximum allowed size"
                 )
-            data = self._raw.read(allowed + 1)
+            read_cap = min(
+                size,
+                remaining_stream + 1,
+                remaining_member_meta + 1,
+                remaining_total_meta + 1,
+            )
+            data = self._raw.read(read_cap)
             self._pos += len(data)
             if self._pos > self._max_stream_bytes:
                 raise UpdaterError(
                     f"Archive {self._archive_name} exceeds maximum uncompressed stream size"
                 )
+            self._charge_metadata(len(data))
             return data
-        data = self._raw.read(size)
+
+        read_cap = min(size, remaining_stream + 1)
+        data = self._raw.read(read_cap)
         self._pos += len(data)
+        if self._pos > self._max_stream_bytes:
+            raise UpdaterError(
+                f"Archive {self._archive_name} exceeds maximum uncompressed stream size"
+            )
         return data
 
     def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
@@ -1007,13 +1055,41 @@ class _BoundedTarStream:
             target = self._pos + offset
         else:
             raise UpdaterError(f"Unsupported seek mode in archive {self._archive_name}")
-        if target < 0 or target > self._max_stream_bytes:
+        if target < self._pos:
+            raise UpdaterError(
+                f"Refusing backward seek in archive {self._archive_name}"
+            )
+        if target > self._max_stream_bytes:
             raise UpdaterError(
                 f"Archive {self._archive_name} exceeds maximum uncompressed stream size"
             )
+        delta = target - self._pos
+        if not self._in_payload:
+            self._charge_metadata(delta)
         new_pos = self._raw.seek(target, os.SEEK_SET)
         self._pos = new_pos
         return new_pos
+
+
+class _SafeTarInfo(tarfile.TarInfo):
+    """TarInfo subclass rejecting sparse headers and oversized extended headers before allocation."""
+
+    def _proc_sparse(self, *args: Any, **kwargs: Any) -> Any:
+        raise UpdaterError(f"Unsupported sparse tar member in archive: {self.name!r}")
+
+    def _proc_pax(self, *args: Any, **kwargs: Any) -> Any:
+        if self.size < 0 or self.size > MAX_TAR_HEADER_BYTES:
+            raise UpdaterError(
+                f"Archive PAX header exceeds maximum allowed size ({MAX_TAR_HEADER_BYTES} bytes)"
+            )
+        return super()._proc_pax(*args, **kwargs)
+
+    def _proc_gnulong(self, *args: Any, **kwargs: Any) -> Any:
+        if self.size < 0 or self.size > MAX_TAR_HEADER_BYTES:
+            raise UpdaterError(
+                f"Archive GNU long header exceeds maximum allowed size ({MAX_TAR_HEADER_BYTES} bytes)"
+            )
+        return super()._proc_gnulong(*args, **kwargs)
 
 
 def extract_tarball(
@@ -1034,7 +1110,6 @@ def extract_tarball(
     member_count = 0
     total_bytes = 0
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    max_single_read = min(MAX_TAR_HEADER_BYTES, max(DOWNLOAD_CHUNK_SIZE, max_extracted_bytes))
     framing_budget = min(max_members * 2048, max(DOWNLOAD_CHUNK_SIZE, max_extracted_bytes * 4))
     max_stream_bytes = max_extracted_bytes + framing_budget
 
@@ -1043,11 +1118,13 @@ def extract_tarball(
             bounded_stream = _BoundedTarStream(
                 gz_fh,
                 max_stream_bytes=max_stream_bytes,
-                max_single_read=max_single_read,
+                max_member_meta_bytes=MAX_TAR_HEADER_BYTES,
+                max_total_meta_bytes=framing_budget,
                 archive_name=archive_name,
             )
-            with tarfile.open(fileobj=bounded_stream, mode="r:") as tf:
+            with tarfile.open(fileobj=bounded_stream, mode="r:", tarinfo=_SafeTarInfo) as tf:
                 for member in tf:
+                    bounded_stream.reset_member_metadata()
                     member_count += 1
                     if member_count > max_members:
                         raise UpdaterError(
@@ -1110,7 +1187,7 @@ def extract_tarball(
                             )
                         safe_file_mode = base_mode | 0o600
                         file_bytes = 0
-                        with src:
+                        with src, bounded_stream.payload_reads():
                             try:
                                 fd = os.open(dest_str, open_flags, safe_file_mode)
                             except FileExistsError:
@@ -1124,7 +1201,7 @@ def extract_tarball(
                                 os.fchmod(fd, safe_file_mode)
                                 while True:
                                     remaining = max_extracted_bytes - total_bytes + 1
-                                    chunk = src.read(min(262_144, max_single_read, remaining))
+                                    chunk = src.read(min(262_144, remaining))
                                     if not chunk:
                                         break
                                     chunk_len = len(chunk)

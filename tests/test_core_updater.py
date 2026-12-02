@@ -959,7 +959,7 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         self.assertEqual((installed_dir_37 / "version.txt").read_text(encoding="utf-8"), "2.37.0\n")
 
     def test_extract_tarball_rejects_pax_bomb_stacked_pax_recursion_and_excess_trailing(self) -> None:
-        # 1. Oversized XHDTYPE PAX header (2 MiB) is rejected by _BoundedTarStream before full read
+        # 1. Oversized 2 MiB XHDTYPE PAX header (with valid following member) fails under PRODUCTION defaults
         pax_bomb = self.root / "pax-bomb.tar.gz"
         with gzip.open(pax_bomb, "wb") as gz:
             ti = tarfile.TarInfo("PaxHeader/x")
@@ -967,11 +967,52 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             ti.size = 2 * 1024 * 1024
             gz.write(ti.tobuf(tarfile.PAX_FORMAT))
             gz.write(b"\x00" * (2 * 1024 * 1024))
+            d = tarfile.TarInfo("Antigravity")
+            d.type = tarfile.DIRTYPE
+            gz.write(d.tobuf(tarfile.PAX_FORMAT))
+            f = tarfile.TarInfo("Antigravity/antigravity")
+            f.size = 4
+            gz.write(f.tobuf(tarfile.PAX_FORMAT))
+            gz.write(b"bin\n" + b"\x00" * 508)
             gz.write(b"\x00" * 1024)
-        with self.assertRaises(cli.UpdaterError):
-            cli.extract_tarball(pax_bomb, self.root / "out-pax-bomb", max_extracted_bytes=1024)
+        with self.assertRaises(cli.UpdaterError) as ctx_pax:
+            cli.extract_tarball(pax_bomb, self.root / "out-pax-bomb")
+        self.assertIn("PAX header exceeds maximum allowed size", str(ctx_pax.exception))
 
-        # 2. Stacked XHDTYPE headers hitting Python recursion limit wrap RecursionError in UpdaterError
+        # 2. Oversized 2 MiB GNUTYPE_LONGNAME header fails under PRODUCTION defaults
+        gnu_bomb = self.root / "gnulong-bomb.tar.gz"
+        with gzip.open(gnu_bomb, "wb") as gz:
+            ti = tarfile.TarInfo("././@LongLink")
+            ti.type = tarfile.GNUTYPE_LONGNAME
+            ti.size = 2 * 1024 * 1024
+            gz.write(ti.tobuf(tarfile.GNU_FORMAT))
+            gz.write(b"a" * (2 * 1024 * 1024))
+            gz.write(b"\x00" * 1024)
+        with self.assertRaises(cli.UpdaterError) as ctx_gnu:
+            cli.extract_tarball(gnu_bomb, self.root / "out-gnu-bomb")
+        self.assertIn("GNU long header exceeds maximum allowed size", str(ctx_gnu.exception))
+
+        # 3. Cumulative stacked PAX headers (3 x 512 KiB = 1.5 MiB for 1 member) fail per-member metadata cap
+        cum_pax = self.root / "cum-pax.tar.gz"
+        with gzip.open(cum_pax, "wb") as gz:
+            rec = b"13 comment=a\n"
+            payload_512k = rec * (512 * 1024 // len(rec))
+            pad = (-len(payload_512k)) % 512
+            ti = tarfile.TarInfo("PaxHeader/c")
+            ti.type = tarfile.XHDTYPE
+            ti.size = len(payload_512k)
+            ti_buf = ti.tobuf(tarfile.PAX_FORMAT)
+            for _ in range(3):
+                gz.write(ti_buf)
+                gz.write(payload_512k)
+                if pad:
+                    gz.write(b"\x00" * pad)
+            gz.write(b"\x00" * 1024)
+        with self.assertRaises(cli.UpdaterError) as ctx_cum:
+            cli.extract_tarball(cum_pax, self.root / "out-cum-pax")
+        self.assertIn("metadata exceeds maximum allowed size", str(ctx_cum.exception))
+
+        # 4. Stacked XHDTYPE headers hitting Python recursion limit wrap RecursionError in UpdaterError
         stacked_pax = self.root / "stacked-pax.tar.gz"
         with gzip.open(stacked_pax, "wb") as gz:
             hdr_ti = tarfile.TarInfo("PaxHeader/r")
@@ -984,7 +1025,41 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         with self.assertRaises(cli.UpdaterError):
             cli.extract_tarball(stacked_pax, self.root / "out-stacked-pax")
 
-        # 3. Excessive trailing data (> MAX_TAR_TRAILING_BYTES) after tar EOF raises UpdaterError
+        # 5. Truncated GNUTYPE_SPARSE header raises UpdaterError (never uncaught IndexError)
+        sparse_tgz = self.root / "truncated-sparse.tar.gz"
+        raw_hdr = bytearray(512)
+        raw_hdr[0:12] = b"Antigravity\x00"
+        raw_hdr[100:108] = b"0000644\x00"
+        raw_hdr[108:116] = b"0000000\x00"
+        raw_hdr[116:124] = b"0000000\x00"
+        raw_hdr[124:136] = b"00000000000\x00"
+        raw_hdr[136:148] = b"00000000000\x00"
+        raw_hdr[148:156] = b"        "
+        raw_hdr[156:157] = tarfile.GNUTYPE_SPARSE
+        raw_hdr[257:265] = b"ustar  \x00"
+        raw_hdr[482] = 1  # isextended = 1
+        chksum = sum(raw_hdr)
+        raw_hdr[148:156] = f"{chksum:06o}\x00 ".encode("ascii")
+        with gzip.open(sparse_tgz, "wb") as gz:
+            gz.write(raw_hdr)
+        with self.assertRaises(cli.UpdaterError) as ctx_sparse:
+            cli.extract_tarball(sparse_tgz, self.root / "out-sparse")
+        self.assertIn("sparse tar member", str(ctx_sparse.exception))
+
+        # 6. Backward seek on _BoundedTarStream is rejected
+        bstream = cli._BoundedTarStream(
+            io.BytesIO(b"0123456789"),
+            max_stream_bytes=1024,
+            max_member_meta_bytes=1024,
+            max_total_meta_bytes=1024,
+            archive_name="sample.tar.gz",
+        )
+        self.assertEqual(bstream.read(5), b"01234")
+        with self.assertRaises(cli.UpdaterError) as ctx_seek:
+            bstream.seek(0)
+        self.assertIn("backward seek", str(ctx_seek.exception))
+
+        # 7. Excessive trailing data (> MAX_TAR_TRAILING_BYTES) after tar EOF raises UpdaterError
         trailing_tgz = self.root / "excess-trailing.tar.gz"
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:") as tf:
@@ -3060,7 +3135,12 @@ class TestIconExtraction(BaseUpdaterTestCase):
             def __exit__(self, *args: object) -> None:
                 self._inner.close()
 
-        for call_idx in (1, 2, 3):
+        expected_msgs = {
+            1: "Corrupt or truncated ASAR archive",
+            2: "Corrupt or truncated ASAR header",
+            3: "Truncated ASAR icon.png payload",
+        }
+        for call_idx, expected_msg in expected_msgs.items():
             with self.subTest(short_read_call=call_idx):
                 def _open_short(
                     p: object, mode: str = "r", *a: object, _idx: int = call_idx, **kw: object
@@ -3071,9 +3151,10 @@ class TestIconExtraction(BaseUpdaterTestCase):
 
                 with (
                     mock.patch("builtins.open", side_effect=_open_short),
-                    self.assertRaises(cli.UpdaterError),
+                    self.assertRaises(cli.UpdaterError) as short_ctx,
                 ):
                     cli.extract_hub_icon_from_asar(valid_asar)
+                self.assertIn(expected_msg, str(short_ctx.exception))
 
 
 class TestDesktopIntegration(BaseUpdaterTestCase):
