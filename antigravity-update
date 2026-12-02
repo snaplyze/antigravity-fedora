@@ -1124,11 +1124,17 @@ def extract_tarball(
             )
             with tarfile.open(fileobj=bounded_stream, mode="r:", tarinfo=_SafeTarInfo) as tf:
                 for member in tf:
+                    tf.members.clear()
                     bounded_stream.reset_member_metadata()
                     member_count += 1
                     if member_count > max_members:
                         raise UpdaterError(
                             f"Archive {archive_name} exceeds maximum member count ({max_members})"
+                        )
+
+                    if getattr(member, "sparse", None):
+                        raise UpdaterError(
+                            f"Unsupported sparse tar member in archive {archive_name}: {member.name!r}"
                         )
 
                     if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
