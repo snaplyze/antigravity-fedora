@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
 import stat
 import subprocess
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -16,6 +18,7 @@ from unittest import mock
 if __package__:
     from .support import (
         BaseUpdaterTestCase,
+        FakeResponse,
         build_hub_tarball,
         build_ide_tarball,
         cli,
@@ -25,6 +28,7 @@ if __package__:
 else:
     from support import (
         BaseUpdaterTestCase,
+        FakeResponse,
         build_hub_tarball,
         build_ide_tarball,
         cli,
@@ -673,6 +677,137 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
             )
         self.assertEqual(rc_locked, 0)
 
+    def test_background_check_rereads_installed_under_lock_after_nm_online(self) -> None:
+        # 1. All variants uninstalled during nm-online -> exits 0 with 0 HTTP calls and no notification/reinstall
+        self._seed_installed("app", "2.35.0")
+        self.nm_online.write_text("#!/bin/sh\n", encoding="utf-8")
+        cli.save_config(self.paths, {"timer_enabled": True, "auto_update": True})
+
+        def uninstall_all_during_nm_online(cmd, **_kwargs):
+            cli._remove_path(self.paths.variant_root("app"))
+            return fake_completed(cmd, 0)
+
+        urlopen_never, seen_empty = make_router({})
+        rc_gone = cli.main(
+            ["background-check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_never,
+            disk_usage=self.ok_disk,
+            run_cmd=uninstall_all_during_nm_online,
+            which=lambda name: f"/usr/bin/{name}",
+            out=io.StringIO(),
+            env={},
+            is_tty=False,
+        )
+        self.assertEqual(rc_gone, 0)
+        self.assertEqual(seen_empty, [])
+        self.assertIsNone(cli.get_installed_version("app", self.paths)[0])
+
+        # 2. Only ide uninstalled during nm-online -> updates app only and never queries or reinstalls ide
+        self._seed_installed("app", "2.35.0")
+        self._seed_installed("ide", "2.8.0")
+        hub_routes, hub_dl = self._hub_routes("2.36.0")
+        urlopen_hub, seen_hub = make_router(hub_routes)
+
+        def uninstall_ide_during_nm_online(cmd, **_kwargs):
+            if cmd[0] == str(self.nm_online):
+                cli._remove_path(self.paths.variant_root("ide"))
+            return fake_completed(cmd, 0)
+
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc_partial = cli.main(
+                ["background-check"],
+                paths=self.paths,
+                machine="x86_64",
+                urlopen=urlopen_hub,
+                disk_usage=self.ok_disk,
+                run_cmd=uninstall_ide_during_nm_online,
+                out=io.StringIO(),
+                env={},
+                is_tty=False,
+            )
+        self.assertEqual(rc_partial, 0)
+        self.assertEqual(seen_hub, [cli.HUB_RELEASES_URL, hub_dl])
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
+        self.assertIsNone(cli.get_installed_version("ide", self.paths)[0])
+
+    def test_background_check_handles_incomplete_read_and_save_state_oserror_cleanly(self) -> None:
+        self._seed_installed("app", "2.35.0")
+
+        for exc in (
+            http.client.IncompleteRead(b"partial", 16),
+            ConnectionResetError("connection reset"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                out = io.StringIO()
+                rc = cli.main(
+                    ["background-check"],
+                    paths=self.paths,
+                    machine="x86_64",
+                    urlopen=lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e),
+                    out=out,
+                    err=io.StringIO(),
+                    env={},
+                    is_tty=False,
+                )
+                self.assertEqual(rc, 0)
+                self.assertIn("Background check skipped app:", out.getvalue())
+
+        # save_state raising OSError after notification dispatch exits 0 cleanly without traceback
+        routes_36, _ = self._hub_routes("2.36.0")
+        urlopen_36, _ = make_router(routes_36)
+        out_save_err = io.StringIO()
+        err_save_err = io.StringIO()
+        with mock.patch.object(cli, "atomic_write_bytes", side_effect=PermissionError("ro state")):
+            rc_save = cli.main(
+                ["background-check"],
+                paths=self.paths,
+                machine="x86_64",
+                urlopen=urlopen_36,
+                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 0),
+                which=lambda name: "/usr/bin/notify-send" if name == "notify-send" else None,
+                out=out_save_err,
+                err=err_save_err,
+                env={},
+                is_tty=False,
+            )
+        self.assertEqual(rc_save, 0)
+        self.assertIn("Background check failed to save state:", out_save_err.getvalue())
+        self.assertEqual(err_save_err.getvalue(), "")
+
+    def test_background_check_skips_downgrade_and_custom_builds(self) -> None:
+        self._seed_installed("app", "2.37.0")  # newer than upstream 2.36.0
+        self._seed_installed("ide", "custom")  # custom build
+        hub_routes, hub_dl = self._hub_routes("2.36.0")
+        ide_routes, ide_dl = self._ide_routes("2.9.0")
+        urlopen, seen = make_router({**hub_routes, **ide_routes})
+
+        for auto_update in (False, True):
+            with self.subTest(auto_update=auto_update):
+                cli.save_config(self.paths, {"timer_enabled": True, "auto_update": auto_update})
+                seen.clear()
+                recorded: list[list[str]] = []
+                rc = cli.main(
+                    ["background-check"],
+                    paths=self.paths,
+                    machine="x86_64",
+                    urlopen=urlopen,
+                    disk_usage=self.ok_disk,
+                    run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
+                    which=lambda name: f"/usr/bin/{name}",
+                    out=io.StringIO(),
+                    env={},
+                    is_tty=False,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(recorded, [])
+                self.assertNotIn(hub_dl, seen)
+                self.assertNotIn(ide_dl, seen)
+                self.assertNotIn(cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64"), seen)
+                self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.37.0")
+                self.assertEqual(cli.get_installed_version("ide", self.paths)[0], "custom")
+
 
 class TestNotificationDedupAndDispatch(BaseDay2TestCase):
     def test_dedup_re_notify_on_newer_version_and_clear_on_update(self) -> None:
@@ -1191,6 +1326,73 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
         self.assertEqual(os.readlink(self.paths.current_link("app")), str(Path("versions") / "2.35.0"))
         staging_entries = list(self.paths.staging_dir("app").iterdir())
         self.assertEqual(staging_entries, [])
+
+    def test_background_check_auto_update_parallel_metadata_and_single_fetch_per_endpoint(
+        self,
+    ) -> None:
+        self._seed_installed("app", "2.35.0")
+        self._seed_installed("ide", "2.8.0")
+        hub_routes, hub_dl = self._hub_routes("2.36.0")
+        ide_routes, ide_dl = self._ide_routes("2.9.0")
+        ide_api = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        all_routes = {**hub_routes, **ide_routes}
+
+        # 1. Notify mode (auto_update=False): only 2 metadata calls total, 0 calls to IDE_UPDATE_API_TMPL
+        urlopen_notify, seen_notify = make_router(all_routes)
+        rc_notify = cli.main(
+            ["background-check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_notify,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 0),
+            which=lambda name: "/usr/bin/notify-send" if name == "notify-send" else None,
+            out=io.StringIO(),
+            env={},
+            is_tty=False,
+        )
+        self.assertEqual(rc_notify, 0)
+        self.assertEqual(set(seen_notify), {cli.HUB_RELEASES_URL, cli.IDE_RELEASES_URL})
+        self.assertEqual(len(seen_notify), 2)
+        self.assertNotIn(ide_api, seen_notify)
+
+        # 2. Auto-update mode: parallel releases check (barrier proves 2 threads) + exact 1 call per endpoint
+        cli.save_config(self.paths, {"timer_enabled": True, "auto_update": True})
+        barrier = threading.Barrier(2, timeout=5)
+        seen_auto: list[str] = []
+        seen_lock = threading.Lock()
+
+        def parallel_auto_urlopen(req: object, timeout: int = 30, context: object = None) -> FakeResponse:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            with seen_lock:
+                seen_auto.append(url)
+            if url in (cli.HUB_RELEASES_URL, cli.IDE_RELEASES_URL):
+                barrier.wait()
+            if url not in all_routes:
+                raise AssertionError(f"Unexpected URL requested: {url}")
+            body, headers = all_routes[url]
+            return FakeResponse(body, headers)
+
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc_auto = cli.main(
+                ["background-check"],
+                paths=self.paths,
+                machine="x86_64",
+                urlopen=parallel_auto_urlopen,
+                disk_usage=self.ok_disk,
+                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 0),
+                out=io.StringIO(),
+                env={},
+                is_tty=False,
+            )
+        self.assertEqual(rc_auto, 0)
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
+        self.assertEqual(cli.get_installed_version("ide", self.paths)[0], "2.9.0")
+        self.assertEqual(seen_auto.count(cli.HUB_RELEASES_URL), 1)
+        self.assertEqual(seen_auto.count(cli.IDE_RELEASES_URL), 1)
+        self.assertEqual(seen_auto.count(ide_api), 1)
+        self.assertEqual(seen_auto.count(hub_dl), 1)
+        self.assertEqual(seen_auto.count(ide_dl), 1)
+        self.assertEqual(len(seen_auto), 5)
 
 
 if __name__ == "__main__":
