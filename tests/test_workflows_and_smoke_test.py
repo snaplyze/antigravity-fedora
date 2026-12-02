@@ -1173,6 +1173,53 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertEqual(req.get_header("Accept"), "application/octet-stream")
         self.assertEqual(req.get_header("Range"), "bytes=0-0")
 
+        with cli._open_url(
+            "https://example.com/archive.tar.gz",
+            urlopen=fake_urlopen,
+            method="HEAD",
+        ) as resp:
+            self.assertEqual(resp.status, 206)
+        self.assertEqual(len(seen_requests), 2)
+        self.assertEqual(seen_requests[1].get_method(), "HEAD")
+
+    def test_resolve_upstream_for_machines_edge_cases(self) -> None:
+        urlopen_never, calls_never = self._make_mock_urlopen()
+        self.assertEqual(
+            cli.resolve_upstream_for_machines("app", (), urlopen=urlopen_never),
+            {},
+        )
+        self.assertEqual(calls_never, [])
+
+        with self.assertRaises(cli.UpdaterError):
+            cli.resolve_upstream_for_machines("app", ("riscv64",), urlopen=urlopen_never)
+        with self.assertRaises(cli.UpdaterError):
+            cli.resolve_upstream_for_machines("invalid", ("x86_64",), urlopen=urlopen_never)
+        self.assertEqual(calls_never, [])
+
+        urlopen_dup, calls_dup = self._make_mock_urlopen()
+        dup_res = cli.resolve_upstream_for_machines(
+            "ide", ("x86_64", "x86_64"), urlopen=urlopen_dup
+        )
+        self.assertEqual(list(dup_res.keys()), ["x86_64"])
+        self.assertEqual(
+            [url for _m, url, _r in calls_dup].count(cli.IDE_RELEASES_URL), 1
+        )
+        self.assertEqual(
+            [url for _m, url, _r in calls_dup].count(
+                cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+            ),
+            1,
+        )
+
+        urlopen_nodl, calls_nodl = self._make_mock_urlopen()
+        nodl_res = cli.resolve_upstream_for_machines(
+            "ide", ("x86_64", "aarch64"), urlopen=urlopen_nodl, include_download=False
+        )
+        self.assertEqual(list(nodl_res.keys()), ["x86_64", "aarch64"])
+        self.assertEqual(nodl_res["x86_64"].url, "")
+        self.assertEqual(nodl_res["aarch64"].url, "")
+        self.assertEqual([url for _m, url, _r in calls_nodl], [cli.IDE_RELEASES_URL])
+
     def test_probe_url_reachable_rejects_https_to_http_redirect_downgrade(self) -> None:
         import email.message
         import urllib.request
@@ -1181,8 +1228,10 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
 
         redirect_headers = email.message.Message()
         redirect_headers["Location"] = "http://insecure.example.com/Antigravity.tar.gz"
+        redirect_methods: list[str] = []
 
-        def fake_https_redirect(_self: Any, _req: Any) -> Any:
+        def fake_https_redirect(_self: Any, req: Any) -> Any:
+            redirect_methods.append(req.get_method())
             resp = urllib.response.addinfourl(
                 io.BytesIO(b""),
                 redirect_headers,
@@ -1196,6 +1245,7 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
             with self.assertRaises(cli.UpdaterError) as ctx:
                 smoke_test.probe_url_reachable(cli, "https://example.com/start")
         self.assertIn("Refusing non-HTTPS URL", str(ctx.exception))
+        self.assertEqual(redirect_methods, ["HEAD"])
 
         # Also prove 405 HEAD -> Range GET fallback rejects HTTPS->HTTP downgrade.
         def fake_head_405_then_redirect(_self: Any, req: Any) -> Any:
@@ -1359,7 +1409,7 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertIn("SHA-256 mismatch", output)
 
     def test_aarch64_404_reachability_fails(self) -> None:
-        urlopen, _ = self._make_mock_urlopen(fail_urls={self.hub_arm64_url: 404})
+        urlopen, calls = self._make_mock_urlopen(fail_urls={self.hub_arm64_url: 404})
         buf = io.StringIO()
 
         rc = smoke_test.main(["--variant", "app"], urlopen=urlopen, out=buf, cli=cli)
@@ -1368,6 +1418,8 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("[FAIL] app:", output)
         self.assertIn("404", output)
+        arm64_calls = [c for c in calls if c[1] == self.hub_arm64_url]
+        self.assertEqual(arm64_calls, [("HEAD", self.hub_arm64_url, None)])
 
     def test_read_only_workspace_guarantee(self) -> None:
         before = _snapshot_workspace(REPO_ROOT)
