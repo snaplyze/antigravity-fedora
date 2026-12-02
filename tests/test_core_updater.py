@@ -640,15 +640,322 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             )
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
-    def test_extract_tarball_missing_tar_raises_updater_error(self) -> None:
+    def test_extract_tarball_corrupt_gzip_and_crc_failure_raises_updater_error(self) -> None:
+        # 1. Empty / non-gzip archive fails cleanly without invoking external tar
         archive = self.root / "dummy.tar.gz"
-        archive.write_bytes(b"")
+        archive.write_bytes(b"not-a-gzip-stream")
         with (
-            mock.patch.object(cli.subprocess, "run", side_effect=FileNotFoundError("tar")),
-            self.assertRaises(cli.UpdaterError) as ctx,
+            mock.patch.object(
+                cli.subprocess, "run", side_effect=AssertionError("extract_tarball must not spawn tar")
+            ),
+            self.assertRaises(cli.UpdaterError),
         ):
-            cli.extract_tarball(archive, self.root / "extract")
-        self.assertIn("tar", str(ctx.exception))
+            cli.extract_tarball(archive, self.root / "extract-corrupt")
+
+        # 2. Valid gzip header with flipped bit in payload fails gzip CRC32 trailer validation
+        crc_path = self.root / "bad-crc.tar.gz"
+        with tarfile.open(crc_path, mode="w:gz") as tf:
+            data = os.urandom(128 * 1024)
+            info = tarfile.TarInfo("Antigravity/antigravity")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        raw = bytearray(crc_path.read_bytes())
+        raw[1000] ^= 0xFF
+        raw[1001] ^= 0xFF
+        crc_path.write_bytes(raw)
+        with self.assertRaises(cli.UpdaterError):
+            cli.extract_tarball(crc_path, self.root / "extract-crc")
+
+    def test_extract_tarball_security_hardening_and_safe_symlinks(self) -> None:
+        def _write_tar(name: str, builder: object, *, tar_format: int = tarfile.PAX_FORMAT) -> Path:
+            path = self.root / name
+            with tarfile.open(path, mode="w:gz", format=tar_format) as tf:
+                builder(tf)
+            return path
+
+        def _add_file(
+            tf: tarfile.TarFile,
+            member: str,
+            data: bytes = b"ok",
+            mode: int = 0o644,
+            *,
+            pax_path: str | None = None,
+        ) -> None:
+            info = tarfile.TarInfo(member)
+            info.size = len(data)
+            info.mode = mode
+            if pax_path is not None:
+                info.pax_headers = {"path": pax_path}
+            tf.addfile(info, io.BytesIO(data))
+
+        def _add_dir(tf: tarfile.TarFile, member: str, mode: int = 0o755) -> None:
+            info = tarfile.TarInfo(member)
+            info.type = tarfile.DIRTYPE
+            info.mode = mode
+            tf.addfile(info)
+
+        def _add_symlink(tf: tarfile.TarFile, member: str, target: str) -> None:
+            info = tarfile.TarInfo(member)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            tf.addfile(info)
+
+        def _add_hardlink(tf: tarfile.TarFile, member: str, target: str) -> None:
+            info = tarfile.TarInfo(member)
+            info.type = tarfile.LNKTYPE
+            info.linkname = target
+            tf.addfile(info)
+
+        # 1. Valid archive with benign "./" root, SUID/world-writable bits stripped,
+        #    internal relative symlinks, and internal hardlink succeeds safely.
+        valid_tar = _write_tar(
+            "valid-safe.tar.gz",
+            lambda tf: (
+                _add_dir(tf, "./", 0o777),
+                _add_dir(tf, "./Antigravity/", 0o2777),
+                _add_dir(tf, "Antigravity/lib", 0o555),
+                _add_file(tf, "Antigravity/antigravity", b"#!/bin/sh\n", 0o4777),
+                _add_file(tf, "Antigravity/lib/libfoo.so.1", b"ELF", 0o666),
+                _add_symlink(tf, "Antigravity/lib/libfoo.so", "libfoo.so.1"),
+                _add_symlink(tf, "Antigravity/bin/antigravity", "../antigravity"),
+                _add_hardlink(tf, "Antigravity/antigravity-hl", "Antigravity/antigravity"),
+            ),
+        )
+        extracted = cli.extract_tarball(valid_tar, self.root / "extract-valid")
+        self.assertEqual(extracted.name, "Antigravity")
+        self.assertEqual(stat.S_IMODE(extracted.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((extracted / "lib").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((extracted / "antigravity").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((extracted / "lib" / "libfoo.so.1").stat().st_mode), 0o644)
+        self.assertEqual(os.readlink(extracted / "lib" / "libfoo.so"), "libfoo.so.1")
+        self.assertEqual(os.readlink(extracted / "bin" / "antigravity"), "../antigravity")
+        self.assertEqual(
+            (extracted / "antigravity-hl").stat().st_ino,
+            (extracted / "antigravity").stat().st_ino,
+        )
+
+        # 2. Unsafe archive cases must all fail with UpdaterError
+        def _fifo_tar(tf: tarfile.TarFile) -> None:
+            info = tarfile.TarInfo("Antigravity/pipe")
+            info.type = tarfile.FIFOTYPE
+            tf.addfile(info)
+
+        def _chr_tar(tf: tarfile.TarFile) -> None:
+            info = tarfile.TarInfo("Antigravity/devnull")
+            info.type = tarfile.CHRTYPE
+            tf.addfile(info)
+
+        unsafe_builders = (
+            ("absolute_path", lambda tf: _add_file(tf, "/etc/passwd")),
+            ("dotdot_path", lambda tf: _add_file(tf, "Antigravity/../../evil")),
+            (
+                "nul_in_name",
+                lambda tf: _add_file(tf, "Antigravity/safe", pax_path="Antigravity/bad\x00name"),
+            ),
+            ("escaping_symlink", lambda tf: _add_symlink(tf, "Antigravity/esc", "../../outside")),
+            ("absolute_symlink", lambda tf: _add_symlink(tf, "Antigravity/abs", "/etc/passwd")),
+            ("top_escape_symlink", lambda tf: _add_symlink(tf, "Antigravity/up", "..")),
+            (
+                "chained_escaping_symlink",
+                lambda tf: (
+                    _add_symlink(tf, "Antigravity/a/b/link1", "../.."),
+                    _add_symlink(tf, "Antigravity/a/b/c/link2", "../link1/../../outside"),
+                ),
+            ),
+            (
+                "symlink_parent_traversal",
+                lambda tf: (
+                    _add_dir(tf, "Antigravity/real"),
+                    _add_symlink(tf, "Antigravity/sub", "real"),
+                    _add_file(tf, "Antigravity/sub/pwn.txt"),
+                ),
+            ),
+            ("escaping_hardlink", lambda tf: _add_hardlink(tf, "Antigravity/hl", "../outside")),
+            ("absolute_hardlink", lambda tf: _add_hardlink(tf, "Antigravity/hl", "/etc/passwd")),
+            (
+                "hardlink_to_symlink",
+                lambda tf: (
+                    _add_file(tf, "Antigravity/f"),
+                    _add_symlink(tf, "Antigravity/s", "f"),
+                    _add_hardlink(tf, "Antigravity/hl", "Antigravity/s"),
+                ),
+            ),
+            ("fifo_node", _fifo_tar),
+            ("chr_node", _chr_tar),
+            (
+                "file_over_dangling_symlink",
+                lambda tf: (
+                    _add_symlink(tf, "Antigravity/s", "nonexistent"),
+                    _add_file(tf, "Antigravity/s", b"pwn"),
+                ),
+            ),
+            (
+                "file_over_dir",
+                lambda tf: (
+                    _add_dir(tf, "Antigravity/sub"),
+                    _add_file(tf, "Antigravity/sub", b"pwn"),
+                ),
+            ),
+            (
+                "top_level_symlink",
+                lambda tf: _add_symlink(tf, "Antigravity", "target"),
+            ),
+        )
+        for label, builder in unsafe_builders:
+            with self.subTest(unsafe_tar=label):
+                tar_path = _write_tar(f"unsafe-{label}.tar.gz", builder)
+                with self.assertRaises(cli.UpdaterError):
+                    cli.extract_tarball(tar_path, self.root / f"extract-unsafe-{label}")
+
+        # 3. Zip-bomb / decompressed size cap (upfront member.size check AND streaming byte check)
+        bomb_tar = _write_tar(
+            "bomb-size.tar.gz",
+            lambda tf: _add_file(tf, "Antigravity/big.bin", b"\x00" * 4096),
+        )
+        with self.assertRaises(cli.UpdaterError) as size_ctx:
+            cli.extract_tarball(bomb_tar, self.root / "extract-bomb-size", max_extracted_bytes=1024)
+        self.assertIn("maximum allowed size", str(size_ctx.exception))
+
+        # Streaming cap catches a lying header where extractfile yields more bytes than member.size
+        lie_tar = _write_tar(
+            "bomb-lie.tar.gz",
+            lambda tf: _add_file(tf, "Antigravity/small.bin", b"A" * 16),
+        )
+        with (
+            mock.patch.object(
+                tarfile.TarFile, "extractfile", return_value=io.BytesIO(b"A" * 2048)
+            ),
+            self.assertRaises(cli.UpdaterError) as lie_ctx,
+        ):
+            cli.extract_tarball(lie_tar, self.root / "extract-bomb-lie", max_extracted_bytes=1024)
+        self.assertIn("maximum allowed size", str(lie_ctx.exception))
+
+        # 4. Member-count bomb cap (small max_members)
+        members_tar = _write_tar(
+            "bomb-members.tar.gz",
+            lambda tf: [_add_file(tf, f"Antigravity/f{i}.txt", b"x") for i in range(12)],
+        )
+        with self.assertRaises(cli.UpdaterError) as mem_ctx:
+            cli.extract_tarball(members_tar, self.root / "extract-bomb-members", max_members=10)
+        self.assertIn("maximum member count", str(mem_ctx.exception))
+
+    def test_install_rejects_symlinked_binary_and_replaces_preexisting_version_txt_symlink(
+        self,
+    ) -> None:
+        # 1. Symlinked binary in extracted archive fails install cleanly without mutating current
+        asar_bytes = build_asar({"icon.png": {"size": len(FAKE_PNG), "offset": "0"}}, FAKE_PNG)
+        buf_sym_bin = io.BytesIO()
+        with tarfile.open(fileobj=buf_sym_bin, mode="w:gz") as tf:
+            real_bin = b"#!/bin/sh\necho real\n"
+            info_real = tarfile.TarInfo("Antigravity/real-bin")
+            info_real.size = len(real_bin)
+            info_real.mode = 0o755
+            tf.addfile(info_real, io.BytesIO(real_bin))
+
+            sym_bin = tarfile.TarInfo("Antigravity/antigravity")
+            sym_bin.type = tarfile.SYMTYPE
+            sym_bin.linkname = "real-bin"
+            tf.addfile(sym_bin)
+
+            asar_info = tarfile.TarInfo("Antigravity/resources/app.asar")
+            asar_info.size = len(asar_bytes)
+            asar_info.mode = 0o644
+            tf.addfile(asar_info, io.BytesIO(asar_bytes))
+
+        bad_routes, _ = hub_routes("2.36.0", "1", tarball=buf_sym_bin.getvalue())
+        urlopen_bad, _ = make_router(bad_routes)
+        with self.assertRaises(cli.UpdaterError) as bin_ctx:
+            cli.install_or_update_variant(
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_bad,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
+        self.assertIn("symlinked binary", str(bin_ctx.exception))
+        self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
+
+        # 2. Pre-existing symlink version.txt inside archive is safely unlinked (not followed)
+        buf_sym_ver = io.BytesIO()
+        with tarfile.open(fileobj=buf_sym_ver, mode="w:gz") as tf:
+            bin_data = b"#!/bin/sh\necho ok\n"
+            info_bin = tarfile.TarInfo("Antigravity/antigravity")
+            info_bin.size = len(bin_data)
+            info_bin.mode = 0o755
+            tf.addfile(info_bin, io.BytesIO(bin_data))
+
+            target_data = b"untouched-target\n"
+            info_tgt = tarfile.TarInfo("Antigravity/target.txt")
+            info_tgt.size = len(target_data)
+            info_tgt.mode = 0o644
+            tf.addfile(info_tgt, io.BytesIO(target_data))
+
+            sym_ver = tarfile.TarInfo("Antigravity/version.txt")
+            sym_ver.type = tarfile.SYMTYPE
+            sym_ver.linkname = "target.txt"
+            tf.addfile(sym_ver)
+
+            asar_info = tarfile.TarInfo("Antigravity/resources/app.asar")
+            asar_info.size = len(asar_bytes)
+            asar_info.mode = 0o644
+            tf.addfile(asar_info, io.BytesIO(asar_bytes))
+
+        ok_routes, _ = hub_routes("2.36.0", "2", tarball=buf_sym_ver.getvalue())
+        urlopen_ok, _ = make_router(ok_routes)
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen_ok,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+        )
+        self.assertEqual(rc, 0)
+        installed_dir = self.paths.versions_dir("app") / "2.36.0"
+        self.assertFalse((installed_dir / "version.txt").is_symlink())
+        self.assertEqual((installed_dir / "version.txt").read_text(encoding="utf-8"), "2.36.0\n")
+        self.assertEqual((installed_dir / "target.txt").read_bytes(), target_data)
+
+        # 3. Pre-existing directory named version.txt/ inside archive is safely replaced
+        buf_dir_ver = io.BytesIO()
+        with tarfile.open(fileobj=buf_dir_ver, mode="w:gz") as tf:
+            bin_data = b"#!/bin/sh\necho ok\n"
+            info_bin = tarfile.TarInfo("Antigravity/antigravity")
+            info_bin.size = len(bin_data)
+            info_bin.mode = 0o755
+            tf.addfile(info_bin, io.BytesIO(bin_data))
+
+            ver_dir_child = tarfile.TarInfo("Antigravity/version.txt/nested.txt")
+            ver_dir_child.size = 1
+            ver_dir_child.mode = 0o644
+            tf.addfile(ver_dir_child, io.BytesIO(b"x"))
+
+            asar_info = tarfile.TarInfo("Antigravity/resources/app.asar")
+            asar_info.size = len(asar_bytes)
+            asar_info.mode = 0o644
+            tf.addfile(asar_info, io.BytesIO(asar_bytes))
+
+        dir_routes, _ = hub_routes("2.37.0", "3", tarball=buf_dir_ver.getvalue())
+        urlopen_dir, _ = make_router(dir_routes)
+        rc_dir = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen_dir,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+        )
+        self.assertEqual(rc_dir, 0)
+        installed_dir_37 = self.paths.versions_dir("app") / "2.37.0"
+        self.assertTrue((installed_dir_37 / "version.txt").is_file())
+        self.assertEqual((installed_dir_37 / "version.txt").read_text(encoding="utf-8"), "2.37.0\n")
 
     def test_download_invalid_content_length_and_multi_chunk_over_64kib(self) -> None:
         # 1. _read_bounded ignores non-numeric Content-Length and still reads valid JSON
@@ -694,15 +1001,16 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             cli.extract_tarball(flat_path, self.root / "extract-flat")
         self.assertIn("top-level directory", str(flat_ctx.exception))
 
-        # 2. Multi-entry root archive returns the lexicographically first directory
+        # 2. Multi-entry root archive fails cleanly (requires single top-level directory)
         multi_path = self.root / "multi.tar.gz"
         with tarfile.open(multi_path, mode="w:gz") as tf:
             for member in ("z-dir/file.txt", "a-dir/file.txt"):
                 info = tarfile.TarInfo(member)
                 info.size = 1
                 tf.addfile(info, io.BytesIO(b"x"))
-        chosen = cli.extract_tarball(multi_path, self.root / "extract-multi")
-        self.assertEqual(chosen.name, "a-dir")
+        with self.assertRaises(cli.UpdaterError) as multi_ctx:
+            cli.extract_tarball(multi_path, self.root / "extract-multi")
+        self.assertIn("top-level directory", str(multi_ctx.exception))
 
         # 3. Bundle missing expected variant binary raises UpdaterError and cleans staging
         bad_tarball = build_hub_tarball(binary_name="wrong-binary-name")
@@ -2537,6 +2845,144 @@ class TestIconExtraction(BaseUpdaterTestCase):
         with self.assertRaises(cli.UpdaterError) as ctx_variant:
             cli.extract_icon("unknown", empty_ide)
         self.assertIn("Unsupported variant", str(ctx_variant.exception))
+
+    def test_asar_and_icon_security_hardening_bounds_depth_keys_and_symlinks(self) -> None:
+        # 1. Invalid pickle magic (must be 4)
+        bad_magic = self.root / "bad-magic.asar"
+        bad_magic.write_bytes(struct.pack("<IIII", 8, 12, 8, 2) + b"{}\x00\x00")
+        with self.assertRaises(cli.UpdaterError) as magic_ctx:
+            cli.extract_hub_icon_from_asar(bad_magic)
+        self.assertIn("pickle magic", str(magic_ctx.exception))
+
+        # 2. json_size > header_size - 8 (even when file is large enough to hold 16 + json_size)
+        bad_json_fit = self.root / "json-exceeds-header.asar"
+        bad_json_fit.write_bytes(struct.pack("<IIII", 4, 16, 12, 12) + (b" " * 32))
+        with self.assertRaises(cli.UpdaterError) as fit_ctx:
+            cli.extract_hub_icon_from_asar(bad_json_fit)
+        self.assertIn("Invalid ASAR header sizes", str(fit_ctx.exception))
+
+        # 3. Oversized json_size > MAX_ASAR_HEADER_BYTES rejected BEFORE reading header
+        oversized_hdr = self.root / "oversized-header.asar"
+        huge_json_size = cli.MAX_ASAR_HEADER_BYTES + 4
+        oversized_hdr.write_bytes(
+            struct.pack("<IIII", 4, huge_json_size + 8, huge_json_size + 4, huge_json_size)
+            + b"{}"
+        )
+        with self.assertRaises(cli.UpdaterError) as hdr_ctx:
+            cli.extract_hub_icon_from_asar(oversized_hdr)
+        self.assertIn("maximum allowed size", str(hdr_ctx.exception))
+
+        # 4. Boolean size/offset, float offset, and oversized packed icon rejected
+        bad_meta_cases = (
+            ("bool_size", {"icon.png": {"size": True, "offset": "0"}}, "Invalid ASAR entry metadata"),
+            ("bool_offset", {"icon.png": {"size": 8, "offset": True}}, "Invalid ASAR entry metadata"),
+            ("float_offset", {"icon.png": {"size": 8, "offset": 1.5}}, "Invalid ASAR offset"),
+            (
+                "oversized_packed_icon",
+                {"icon.png": {"size": cli.MAX_ICON_BYTES + 1, "offset": "0"}},
+                "maximum allowed size",
+            ),
+        )
+        for label, tree, expected_msg in bad_meta_cases:
+            with self.subTest(bad_meta=label):
+                p = self.root / f"{label}.asar"
+                p.write_bytes(build_asar(tree, FAKE_PNG))
+                with self.assertRaises(cli.UpdaterError) as ctx:
+                    cli.extract_hub_icon_from_asar(p)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        # 5. Nesting depth > MAX_ASAR_DEPTH raises UpdaterError
+        deep_tree: dict[str, object] = {}
+        cursor = deep_tree
+        for idx in range(cli.MAX_ASAR_DEPTH + 1):
+            nxt: dict[str, object] = {}
+            cursor[f"d{idx}"] = {"files": nxt}
+            cursor = nxt
+        cursor["icon.png"] = {"size": len(FAKE_PNG), "offset": "0"}
+        with self.assertRaises(cli.UpdaterError) as depth_ctx:
+            cli._find_asar_file(deep_tree, "icon.png")
+        self.assertIn("maximum depth", str(depth_ctx.exception))
+
+        # 6. Traversal / invalid ASAR entry keys rejected
+        for bad_key in ("..", ".", "", "/tmp", "a/b", "a\\b", "a\x00b"):
+            with self.subTest(bad_key=bad_key):
+                bad_key_asar = self.root / f"bad-key-{abs(hash(bad_key))}.asar"
+                bad_key_asar.write_bytes(
+                    build_asar({bad_key: {"files": {"icon.png": {"unpacked": True}}}}, b"")
+                )
+                with self.assertRaises(cli.UpdaterError) as key_ctx:
+                    cli.extract_hub_icon_from_asar(bad_key_asar)
+                self.assertIn("Invalid ASAR entry name", str(key_ctx.exception))
+
+        # 7. Symlinked app.asar, resources/, app.asar.unpacked, unpacked icon.png, and oversized unpacked icon
+        outside_png = self.root / "outside.png"
+        outside_png.write_bytes(FAKE_PNG)
+        outside_asar = self.root / "outside.asar"
+        outside_asar.write_bytes(
+            build_asar({"icon.png": {"size": len(FAKE_PNG), "offset": "0"}}, FAKE_PNG)
+        )
+
+        # Symlinked app.asar
+        sym_asar_bundle = self.root / "bundle-sym-asar"
+        (sym_asar_bundle / "resources").mkdir(parents=True)
+        (sym_asar_bundle / "resources" / "app.asar").symlink_to(outside_asar)
+        with self.assertRaises(cli.UpdaterError):
+            cli.extract_icon("app", sym_asar_bundle)
+
+        # Symlinked resources/ dir
+        sym_res_bundle = self.root / "bundle-sym-res"
+        sym_res_bundle.mkdir()
+        outside_res = self.root / "outside-res"
+        outside_res.mkdir()
+        (outside_res / "app.asar").write_bytes(outside_asar.read_bytes())
+        (sym_res_bundle / "resources").symlink_to(outside_res)
+        with self.assertRaises(cli.UpdaterError):
+            cli.extract_icon("app", sym_res_bundle)
+
+        # Symlinked app.asar.unpacked
+        unpacked_bundle = self.root / "bundle-sym-unpacked"
+        (unpacked_bundle / "resources").mkdir(parents=True)
+        asar_unp = unpacked_bundle / "resources" / "app.asar"
+        asar_unp.write_bytes(build_asar({"icon.png": {"size": len(FAKE_PNG), "unpacked": True}}, b""))
+        outside_unpacked = self.root / "outside-unpacked"
+        outside_unpacked.mkdir()
+        (outside_unpacked / "icon.png").write_bytes(FAKE_PNG)
+        (unpacked_bundle / "resources" / "app.asar.unpacked").symlink_to(outside_unpacked)
+        with self.assertRaises(cli.UpdaterError):
+            cli.extract_icon("app", unpacked_bundle)
+
+        # Symlinked unpacked icon.png
+        (unpacked_bundle / "resources" / "app.asar.unpacked").unlink()
+        unpacked_dir = unpacked_bundle / "resources" / "app.asar.unpacked"
+        unpacked_dir.mkdir()
+        (unpacked_dir / "icon.png").symlink_to(outside_png)
+        with self.assertRaises(cli.UpdaterError):
+            cli.extract_icon("app", unpacked_bundle)
+
+        # Oversized unpacked icon.png (sparse truncate, zero disk allocation)
+        (unpacked_dir / "icon.png").unlink()
+        huge_unpacked = unpacked_dir / "icon.png"
+        huge_unpacked.write_bytes(FAKE_PNG)
+        os.truncate(huge_unpacked, cli.MAX_ICON_BYTES + 1)
+        with self.assertRaises(cli.UpdaterError) as unp_size_ctx:
+            cli.extract_icon("app", unpacked_bundle)
+        self.assertIn("maximum allowed size", str(unp_size_ctx.exception))
+
+        # 8. Symlinked IDE code.png and oversized IDE code.png
+        ide_bundle = self.root / "ide-hardening"
+        ide_linux = ide_bundle / "resources" / "app" / "resources" / "linux"
+        ide_linux.mkdir(parents=True)
+        (ide_linux / "code.png").symlink_to(outside_png)
+        with self.assertRaises(cli.UpdaterError):
+            cli.extract_icon("ide", ide_bundle)
+
+        (ide_linux / "code.png").unlink()
+        huge_ide_icon = ide_linux / "code.png"
+        huge_ide_icon.write_bytes(FAKE_PNG)
+        os.truncate(huge_ide_icon, cli.MAX_ICON_BYTES + 1)
+        with self.assertRaises(cli.UpdaterError) as ide_size_ctx:
+            cli.extract_icon("ide", ide_bundle)
+        self.assertIn("maximum allowed size", str(ide_size_ctx.exception))
 
 
 class TestDesktopIntegration(BaseUpdaterTestCase):

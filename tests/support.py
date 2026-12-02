@@ -52,6 +52,7 @@ SHIM_SYSTEM_COMMANDS = (
     "python3",
     "rm",
     "sha256sum",
+    "stat",
 )
 
 

@@ -93,13 +93,27 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+is_trusted_local_cli() {
+    local cli_path="$1"
+    local dir_path="$2"
+    local perm=""
+    local other_perm=""
+    [[ -n "$dir_path" && -d "$dir_path" && ! -L "$dir_path" && -O "$dir_path" ]] || return 1
+    [[ -f "$cli_path" && ! -L "$cli_path" && -O "$cli_path" ]] || return 1
+    command -v stat >/dev/null 2>&1 || return 1
+    perm="$(stat -c '%a' -- "$dir_path" 2>/dev/null)" || return 1
+    [[ "$perm" =~ ^[0-7]+$ ]] || return 1
+    other_perm="${perm: -1}"
+    [[ "$other_perm" != [2367] ]]
+}
+
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
     SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
 fi
 
 SOURCE_CLI=""
-if [[ -z "$BASE_URL" && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/antigravity-update" ]]; then
+if [[ -z "$BASE_URL" && -n "$SCRIPT_DIR" ]] && is_trusted_local_cli "$SCRIPT_DIR/antigravity-update" "$SCRIPT_DIR"; then
     SOURCE_CLI="$SCRIPT_DIR/antigravity-update"
 else
     for tool in curl sha256sum; do

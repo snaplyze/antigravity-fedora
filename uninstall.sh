@@ -76,6 +76,20 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+is_trusted_local_cli() {
+    local cli_path="$1"
+    local dir_path="$2"
+    local perm=""
+    local other_perm=""
+    [[ -n "$dir_path" && -d "$dir_path" && ! -L "$dir_path" && -O "$dir_path" ]] || return 1
+    [[ -f "$cli_path" && ! -L "$cli_path" && -O "$cli_path" ]] || return 1
+    command -v stat >/dev/null 2>&1 || return 1
+    perm="$(stat -c '%a' -- "$dir_path" 2>/dev/null)" || return 1
+    [[ "$perm" =~ ^[0-7]+$ ]] || return 1
+    other_perm="${perm: -1}"
+    [[ "$other_perm" != [2367] ]]
+}
+
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
     SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
@@ -85,7 +99,7 @@ CLI_PATH=""
 if [[ -z "${ANTIGRAVITY_RELEASE_BASE_URL:-}" ]]; then
     if [[ -f "$HOME/.local/bin/antigravity-update" ]]; then
         CLI_PATH="$HOME/.local/bin/antigravity-update"
-    elif [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/antigravity-update" ]]; then
+    elif [[ -n "$SCRIPT_DIR" ]] && is_trusted_local_cli "$SCRIPT_DIR/antigravity-update" "$SCRIPT_DIR"; then
         CLI_PATH="$SCRIPT_DIR/antigravity-update"
     elif command -v antigravity-update >/dev/null 2>&1; then
         CLI_PATH="$(command -v antigravity-update)"
