@@ -217,7 +217,7 @@ def _has_lint_suite(scripts: str) -> bool:
         and _runs_tool_on_shims(expanded, r"\bbash\s+-n\b")
         and _runs_tool_on_shims(
             expanded,
-            r"\bshellcheck\b(?!.*(?:-S\s*|--severity(?:\s+|=))error\b)",
+            r"\bshellcheck\b(?!.*(?:-S\s*|--severity(?:\s+|=))(?:error|warning)\b)",
         )
     )
 
@@ -275,6 +275,46 @@ class TestRepoInvariants(unittest.TestCase):
     def test_smoke_script_is_executable(self) -> None:
         mode = SMOKE_SCRIPT.stat().st_mode
         self.assertTrue(mode & stat.S_IXUSR, f"{SMOKE_SCRIPT} must be executable")
+
+    def test_pyproject_ruff_includes_cli_script(self) -> None:
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        in_ruff = False
+        ruff_lines: list[str] = []
+        for raw_line in pyproject_text.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_ruff = stripped == "[tool.ruff]"
+                continue
+            if in_ruff:
+                ruff_lines.append(raw_line)
+        ruff_section = "\n".join(ruff_lines)
+        self.assertRegex(
+            ruff_section,
+            r'extend-include\s*=\s*\[[^\]]*["\']antigravity-update["\'][^\]]*\]',
+            "pyproject.toml [tool.ruff] must include antigravity-update via extend-include",
+        )
+
+    def test_makefile_defines_full_check_gate_and_strict_shellcheck(self) -> None:
+        makefile_path = REPO_ROOT / "Makefile"
+        makefile_text = makefile_path.read_text(encoding="utf-8")
+        targets = _parse_makefile_targets(makefile_path)
+        for name in ("check", "compile", "lint", "test"):
+            self.assertIn(name, targets, f"Makefile missing target {name!r}")
+        self.assertIn("lint", targets["check"][0])
+        self.assertIn("test", targets["check"][0])
+        self.assertTrue(_has_py_compile(_expand_make_recipes("make compile")))
+        self.assertTrue(_has_lint_suite("make lint"))
+        self.assertTrue(_has_test_suite("make test"))
+        self.assertTrue(_has_lint_suite("make check"))
+        self.assertTrue(_has_test_suite("make check"))
+        self.assertNotRegex(makefile_text, r"shellcheck\b.*(?:-S\s*|--severity(?:\s+|=))(?:error|warning)\b")
+        for wf_path in (CI_WORKFLOW, RELEASE_WORKFLOW):
+            wf_text = wf_path.read_text(encoding="utf-8")
+            self.assertNotRegex(
+                wf_text,
+                r"shellcheck\b.*(?:-S\s*|--severity(?:\s+|=))(?:error|warning)\b",
+                f"{wf_path.name} must not downgrade shellcheck below info",
+            )
 
 
 class TestWorkflowDefinitions(unittest.TestCase):

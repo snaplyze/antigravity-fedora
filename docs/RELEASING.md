@@ -1,8 +1,8 @@
 # Releasing
 
 Releases are tag-driven. The GitHub Actions release workflow validates the tag,
-runs the full test suite, stages the CLI, generates `SHA256SUMS`, and publishes
-the GitHub Release.
+runs pre-release checks (`make check`), stages the CLI, generates `SHA256SUMS`,
+and publishes the GitHub Release.
 
 ## Versioning
 
@@ -41,7 +41,7 @@ The release tag must be `v` followed by the same version: `v0.1.0`.
 
 - Rejects tags that do not match `vX.Y.Z`.
 - Rejects tags whose version does not match `VERSION`.
-- Runs linting, shell syntax checks, and the offline test suite.
+- Runs `make check` (`py_compile`, `ruff`, `shellcheck -S info`, `bash -n`, and the offline test suite).
 - Publishes `antigravity-update` and `SHA256SUMS` as release assets.
 - Uses the tag as the release name.
 

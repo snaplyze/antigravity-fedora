@@ -1,11 +1,16 @@
-.PHONY: check lint test
+PYTHON ?= python3
+
+.PHONY: check compile lint test
 
 check: lint test
 
-lint:
+compile:
+	$(PYTHON) -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py
+
+lint: compile
 	ruff check .
-	shellcheck -S warning install.sh uninstall.sh
+	shellcheck -S info install.sh uninstall.sh
 	bash -n install.sh uninstall.sh
 
-test:
-	python3 -m unittest discover -s tests -v
+test: compile
+	$(PYTHON) -m unittest discover -s tests -v
