@@ -164,7 +164,7 @@ def _parse_makefile_targets(makefile_path: Path) -> dict[str, tuple[list[str], l
             current_target = None
             continue
         var_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\?=|:=|=)\s*(.+)$", stripped)
-        if var_match and ":" not in stripped.split("=", 1)[0]:
+        if var_match:
             variables[var_match.group(1)] = var_match.group(2).strip()
             current_target = None
             continue
@@ -217,7 +217,7 @@ def _has_lint_suite(scripts: str) -> bool:
         and _runs_tool_on_shims(expanded, r"\bbash\s+-n\b")
         and _runs_tool_on_shims(
             expanded,
-            r"\bshellcheck\b(?!.*(?:-S|--severity)(?:\s+|=)error\b)",
+            r"\bshellcheck\b(?!.*(?:-S\s*|--severity(?:\s+|=))error\b)",
         )
     )
 
@@ -239,6 +239,7 @@ def _job_transitive_needs(jobs: dict[str, Any], job_name: str) -> set[str]:
             if dep not in result:
                 result.add(dep)
                 stack.append(dep)
+    result.discard(job_name)
     return result
 
 
@@ -377,10 +378,20 @@ class TestWorkflowDefinitions(unittest.TestCase):
             _has_lint_suite(prior_runs) and _has_test_suite(prior_runs),
             "Pre-release checks must run before gh release create",
         )
+        self.assertIn("VERSION", prior_runs)
+        self.assertTrue(
+            "GITHUB_REF_NAME" in prior_runs or "github.ref_name" in prior_runs,
+            "Tag vs VERSION validation must run before gh release create",
+        )
         self.assertRegex(
             prior_runs,
             r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*>\s*SHA256SUMS\b",
             "SHA256SUMS must be generated before gh release create",
+        )
+        self.assertRegex(
+            prior_runs,
+            r"\bsha256sum\s+-c\s+--strict\s+SHA256SUMS\b",
+            "SHA256SUMS must be verified before gh release create",
         )
         self.assertRegex(
             prior_runs,
