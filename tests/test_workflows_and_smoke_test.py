@@ -281,16 +281,18 @@ class TestRepoInvariants(unittest.TestCase):
         in_ruff = False
         ruff_lines: list[str] = []
         for raw_line in pyproject_text.splitlines():
-            stripped = raw_line.strip()
+            stripped = raw_line.split("#", 1)[0].strip()
+            if not stripped:
+                continue
             if stripped.startswith("[") and stripped.endswith("]"):
                 in_ruff = stripped == "[tool.ruff]"
                 continue
             if in_ruff:
-                ruff_lines.append(raw_line)
+                ruff_lines.append(stripped)
         ruff_section = "\n".join(ruff_lines)
         self.assertRegex(
             ruff_section,
-            r'extend-include\s*=\s*\[[^\]]*["\']antigravity-update["\'][^\]]*\]',
+            r'(?m)^extend-include\s*=\s*\[[^\]]*["\']antigravity-update["\'][^\]]*\]',
             "pyproject.toml [tool.ruff] must include antigravity-update via extend-include",
         )
 
@@ -303,6 +305,7 @@ class TestRepoInvariants(unittest.TestCase):
         self.assertIn("lint", targets["check"][0])
         self.assertIn("test", targets["check"][0])
         self.assertTrue(_has_py_compile(_expand_make_recipes("make compile")))
+        self.assertTrue(_has_py_compile(_expand_make_recipes("make lint")))
         self.assertTrue(_has_lint_suite("make lint"))
         self.assertTrue(_has_test_suite("make test"))
         self.assertTrue(_has_lint_suite("make check"))
