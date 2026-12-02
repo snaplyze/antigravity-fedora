@@ -30,9 +30,10 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
 VERSION = "0.1.0"
 DEFAULT_REPO = "snaplyze/antigravity-fedora"
@@ -167,7 +168,7 @@ class Paths:
     home: Path
     xdg_data_home: Path
     xdg_state_home: Path
-    xdg_config_home: Path | None = None
+    xdg_config_home: Path
     proc_root: Path = Path("/proc")
     system_applications_dir: Path = Path("/usr/share/applications")
     opt_dir: Path = Path("/opt")
@@ -181,14 +182,20 @@ class Paths:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Paths:
         source = os.environ if env is None else env
         home = Path(source.get("HOME") or str(Path.home()))
-        data_home = Path(source.get("XDG_DATA_HOME") or (home / ".local" / "share"))
-        state_home = Path(source.get("XDG_STATE_HOME") or (home / ".local" / "state"))
-        config_home = Path(source.get("XDG_CONFIG_HOME") or (home / ".config"))
+
+        def _xdg_dir(var_name: str, default: Path) -> Path:
+            raw = source.get(var_name)
+            if raw:
+                candidate = Path(raw)
+                if candidate.is_absolute():
+                    return candidate
+            return default
+
         return cls(
             home=home,
-            xdg_data_home=data_home,
-            xdg_state_home=state_home,
-            xdg_config_home=config_home,
+            xdg_data_home=_xdg_dir("XDG_DATA_HOME", home / ".local" / "share"),
+            xdg_state_home=_xdg_dir("XDG_STATE_HOME", home / ".local" / "state"),
+            xdg_config_home=_xdg_dir("XDG_CONFIG_HOME", home / ".config"),
         )
 
     @property
@@ -212,9 +219,6 @@ class Paths:
 
     def legacy_opt_dirs(self, variant_key: str) -> tuple[Path, ...]:
         return tuple(self.opt_dir / name for name in VARIANTS[variant_key].legacy_dir_names)
-
-    def legacy_dir(self, variant_key: str) -> Path:
-        return self.legacy_user_dirs(variant_key)[0]
 
     @property
     def bin_dir(self) -> Path:
@@ -258,12 +262,8 @@ class Paths:
         return self.state_dir / "state.json"
 
     @property
-    def config_home(self) -> Path:
-        return self.xdg_config_home if self.xdg_config_home is not None else self.home / ".config"
-
-    @property
     def config_dir(self) -> Path:
-        return self.config_home / "antigravity-update"
+        return self.xdg_config_home / "antigravity-update"
 
     @property
     def config_path(self) -> Path:
@@ -271,7 +271,7 @@ class Paths:
 
     @property
     def systemd_user_dir(self) -> Path:
-        return self.config_home / "systemd" / "user"
+        return self.xdg_config_home / "systemd" / "user"
 
     @property
     def service_unit_path(self) -> Path:
@@ -358,6 +358,14 @@ class FileLock:
             os.close(fd)
 
 
+def _maybe_lock(
+    lock_path: Path,
+    *,
+    enabled: bool,
+) -> contextlib.AbstractContextManager[FileLock | None]:
+    return FileLock(lock_path) if enabled else contextlib.nullcontext(None)
+
+
 def normalize_variant(mode: str) -> str:
     canonical = VARIANT_ALIASES.get(mode, mode)
     if canonical not in VARIANTS:
@@ -395,11 +403,10 @@ def is_update_available(installed_ver: str | None, latest_ver: str) -> bool:
     return latest_key > installed_key
 
 
-def require_https(url: str) -> str:
+def require_https(url: str) -> None:
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or not parts.netloc:
         raise UpdaterError(f"Refusing non-HTTPS URL: {url}")
-    return url
 
 
 def quote_url_path(url: str) -> str:
@@ -537,12 +544,13 @@ def _parse_release_entry(
     entry: Mapping[str, Any],
     *,
     require_exec_id: bool,
-) -> tuple[str, str | None] | None:
+    source_url: str | None = None,
+) -> tuple[str, tuple[int, ...], str | None] | None:
     raw_version = entry.get("version")
-    if not isinstance(raw_version, str):
-        return None
-    ver = raw_version.strip()
+    ver = raw_version.strip() if isinstance(raw_version, str) else ""
     if not VERSION_RE.fullmatch(ver):
+        if source_url is not None:
+            raise UpdaterError(f"Invalid version in {source_url}: {raw_version!r}")
         return None
     raw_exec_id = entry.get("execution_id")
     exec_id: str | None = None
@@ -551,8 +559,10 @@ def _parse_release_entry(
         if EXEC_ID_RE.fullmatch(candidate):
             exec_id = candidate
     if require_exec_id and exec_id is None:
+        if source_url is not None:
+            raise UpdaterError(f"Invalid execution_id in {source_url}: {raw_exec_id!r}")
         return None
-    return ver, exec_id
+    return ver, tuple(int(part) for part in ver.split(".")), exec_id
 
 
 def _extract_release_record(
@@ -562,13 +572,11 @@ def _extract_release_record(
     require_exec_id: bool = True,
 ) -> tuple[str, str | None]:
     if isinstance(payload, dict):
-        parsed = _parse_release_entry(payload, require_exec_id=require_exec_id)
-        if parsed is None:
-            raw_version = payload.get("version")
-            if not isinstance(raw_version, str) or not VERSION_RE.fullmatch(raw_version.strip()):
-                raise UpdaterError(f"Invalid version in {source_url}: {raw_version!r}")
-            raise UpdaterError(f"Invalid execution_id in {source_url}: {payload.get('execution_id')!r}")
-        return parsed
+        parsed = _parse_release_entry(
+            payload, require_exec_id=require_exec_id, source_url=source_url
+        )
+        assert parsed is not None
+        return parsed[0], parsed[2]
 
     if isinstance(payload, list):
         dict_entries = [item for item in payload if isinstance(item, dict)]
@@ -581,10 +589,11 @@ def _extract_release_record(
         ]
         if not parsed_entries:
             raise UpdaterError(f"No valid release record found in releases payload from {source_url}")
-        return max(
+        best = max(
             parsed_entries,
-            key=lambda rec: (version_key(rec[0]), int(rec[1]) if rec[1] is not None else -1),
+            key=lambda rec: (rec[1], int(rec[2]) if rec[2] is not None else -1),
         )
+        return best[0], best[2]
 
     raise UpdaterError(f"Unexpected releases payload type from {source_url}")
 
@@ -633,8 +642,7 @@ def resolve_upstream_for_machines(
     if variant_key == "app":
         payload = http_get_json(HUB_RELEASES_URL, urlopen=urlopen)
         ver, exec_id = _extract_release_record(payload, HUB_RELEASES_URL, require_exec_id=True)
-        if exec_id is None:
-            raise UpdaterError(f"Invalid execution_id in {HUB_RELEASES_URL}: None")
+        assert exec_id is not None
         return {
             machine: ReleaseInfo(
                 version=ver,
@@ -938,9 +946,13 @@ def extract_icon(variant_key: str, bundle_dir: Path) -> bytes:
     raise UpdaterError(f"Unsupported variant for icon extraction: {variant_key}")
 
 
+def _temp_sibling_path(target: Path) -> Path:
+    return target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+
+
 def atomic_write_bytes(dest_path: Path, data: bytes, mode: int = 0o644) -> None:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.parent / f".{dest_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_path = _temp_sibling_path(dest_path)
     fd: int | None = None
     created = False
     try:
@@ -966,7 +978,7 @@ def atomic_write_bytes(dest_path: Path, data: bytes, mode: int = 0o644) -> None:
 
 def atomic_symlink(target: Path | str, link_path: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_link = link_path.parent / f".{link_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_link = _temp_sibling_path(link_path)
     created = False
     try:
         os.symlink(str(target), tmp_link)
@@ -1016,10 +1028,9 @@ def _is_dir_in_use(directory: Path, exe_targets: Sequence[str]) -> bool:
     roots = _dir_roots(directory)
     prefixes = tuple(root.rstrip("/") + "/" for root in roots)
     root_set = set(roots)
-    for exe_target in exe_targets:
-        if exe_target.startswith(prefixes) or exe_target in root_set:
-            return True
-    return False
+    return any(
+        exe_target.startswith(prefixes) or exe_target in root_set for exe_target in exe_targets
+    )
 
 
 def find_running_pids_by_variant(
@@ -1106,11 +1117,14 @@ def preserve_legacy_desktop(variant_key: str, paths: Paths) -> bool:
         os.replace(local_desktop, local_legacy)
         repositioned = True
 
-    if system_desktop.is_file() and _file_contains_legacy_marker(system_desktop):
-        if not local_legacy.exists():
-            paths.applications_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(system_desktop, local_legacy)
-            repositioned = True
+    if (
+        system_desktop.is_file()
+        and _file_contains_legacy_marker(system_desktop)
+        and not local_legacy.exists()
+    ):
+        paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(system_desktop, local_legacy)
+        repositioned = True
 
     return repositioned
 
@@ -1131,11 +1145,10 @@ def _format_desktop_exec_arg(path: Path) -> str:
 def render_desktop_entry(
     variant: VariantSpec,
     bin_path: Path,
-    cli_path: Path | None = None,
+    cli_path: Path,
 ) -> str:
-    effective_cli = bin_path.parent / "antigravity-update" if cli_path is None else cli_path
     formatted_bin = _format_desktop_exec_arg(bin_path)
-    formatted_cli = _format_desktop_exec_arg(effective_cli)
+    formatted_cli = _format_desktop_exec_arg(cli_path)
     return (
         "[Desktop Entry]\n"
         "Version=1.0\n"
@@ -1192,7 +1205,6 @@ def write_desktop_integration(
     desktop_file = paths.desktop_path(variant_key)
     content = render_desktop_entry(variant, paths.bin_link(variant_key), cli_path=paths.cli_bin_path)
     atomic_write_bytes(desktop_file, content.encode("utf-8"), mode=0o644)
-    os.utime(desktop_file, None)
     if refresh_caches:
         _refresh_desktop_caches(paths)
     return repositioned
@@ -1504,9 +1516,9 @@ def handle_legacy_system_cleanup(
     run_cmd: Callable[..., Any],
     out: Any,
     fail_on_error: bool,
-) -> bool:
+) -> None:
     if not legacy_paths:
-        return False
+        return
 
     removable_paths = _filter_legacy_system_paths(
         legacy_paths,
@@ -1515,7 +1527,7 @@ def handle_legacy_system_cleanup(
         out=out,
     )
     if not removable_paths:
-        return False
+        return
 
     cmds = build_sudo_cleanup_commands(removable_paths, paths)
     formatted_cmds = [shlex.join(cmd) for cmd in cmds]
@@ -1537,20 +1549,20 @@ def handle_legacy_system_cleanup(
 
     if dry_run:
         print("[dry-run] Skipping sudo cleanup.", file=out)
-        return False
+        return
 
     if not is_tty:
         print(
             "Non-interactive mode: not invoking sudo. Run the command(s) above manually to remove legacy system files.",
             file=out,
         )
-        return False
+        return
 
     if not assume_yes:
         answer = input_fn("Remove these legacy system files with sudo? [y/N]: ").strip().lower()
         if answer not in ("y", "yes"):
             print("Skipped legacy system cleanup. You can run the command(s) above manually.", file=out)
-            return False
+            return
 
     for cmd in cmds:
         try:
@@ -1560,16 +1572,14 @@ def handle_legacy_system_cleanup(
             if fail_on_error:
                 raise UpdaterError(msg) from exc
             print(f"Warning: {msg}. Run the command(s) above manually.", file=out)
-            return False
+            return
         if result.returncode != 0:
             msg = f"Legacy system cleanup failed (exit {result.returncode}): {shlex.join(cmd)}"
             if fail_on_error:
                 raise UpdaterError(msg)
             print(f"Warning: {msg}", file=out)
             print("Run the command(s) above manually to finish cleanup.", file=out)
-            return False
-
-    return True
+            return
 
 
 def _update_legacy_desktop_icon(variant_key: str, paths: Paths) -> bool:
@@ -1577,17 +1587,18 @@ def _update_legacy_desktop_icon(variant_key: str, paths: Paths) -> bool:
     if variant.icon_name == "antigravity":
         return False
     desktop_file = paths.desktop_path(variant_key)
-    if not desktop_file.is_file() or _file_contains_legacy_marker(desktop_file):
+    if not desktop_file.is_file():
         return False
     try:
         text = desktop_file.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        return False
+    if LEGACY_MARKER in text:
         return False
     updated = re.sub(r"^Icon=antigravity$", f"Icon={variant.icon_name}", text, flags=re.MULTILINE)
     if updated == text:
         return False
     atomic_write_bytes(desktop_file, updated.encode("utf-8"), mode=0o644)
-    os.utime(desktop_file, None)
     return True
 
 
@@ -2072,7 +2083,7 @@ def _install_or_update_variant(
         os.chmod(binary_path, current_mode | 0o111)
         atomic_write_bytes(
             extracted_dir / "version.txt",
-            f"{resolved_release.version}\n".encode("utf-8"),
+            f"{resolved_release.version}\n".encode(),
             mode=0o644,
         )
 
@@ -2279,10 +2290,13 @@ def _cleanup_stale_self_update_tmps(script_path: Path) -> None:
     prefix = f".{script_path.name}."
     with contextlib.suppress(OSError):
         for item in parent.iterdir():
-            if item.name.startswith(prefix) and item.name.endswith(".tmp"):
-                if item.is_file() or item.is_symlink():
-                    with contextlib.suppress(OSError):
-                        item.unlink(missing_ok=True)
+            if (
+                item.name.startswith(prefix)
+                and item.name.endswith(".tmp")
+                and (item.is_file() or item.is_symlink())
+            ):
+                with contextlib.suppress(OSError):
+                    item.unlink(missing_ok=True)
 
 
 def _validate_release_repo(repo: str) -> str:
@@ -2350,10 +2364,7 @@ def self_update(
     if not expected_sha:
         raise UpdaterError("SHA256SUMS does not contain an entry for antigravity-update")
 
-    tmp_path = (
-        script_path.parent
-        / f".{script_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    )
+    tmp_path = _temp_sibling_path(script_path)
     try:
         download_and_verify(
             script_url,
@@ -2695,7 +2706,7 @@ def launch_update_in_terminal(
     run_cmd: Callable[..., Any] = subprocess.run,
     which: Callable[[str], str | None] = shutil.which,
     popen: Callable[..., Any] = subprocess.Popen,
-) -> list[str]:
+) -> None:
     resolved_mode = "all" if mode == "all" else normalize_variant(mode)
     update_cmd = shlex.join([str(paths.cli_bin_path), "update", "--mode", resolved_mode])
     shell_script = (
@@ -2712,11 +2723,10 @@ def launch_update_in_terminal(
                 check=False,
             )
             if res.returncode == 0:
-                return cmd
+                return
         except OSError:
             pass
     popen(cmd, start_new_session=True)
-    return cmd
 
 
 def _format_update_notification(updates: Mapping[str, str]) -> tuple[str, str, str, str, str]:
@@ -3365,6 +3375,7 @@ def main(
     argv: list[str] | None = None,
     *,
     paths: Paths | None = None,
+    target_script: Path | None = None,
     env: Mapping[str, str] | None = None,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
     disk_usage: Callable[[Path], Any] = shutil.disk_usage,
@@ -3462,9 +3473,9 @@ def main(
             )
 
         if args.command == "self-update":
-            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
-            with lock_ctx:
+            with _maybe_lock(resolved_paths.lock_path, enabled=not args.dry_run):
                 return self_update(
+                    target_script=target_script,
                     dry_run=args.dry_run,
                     force=args.force,
                     env=env_map,
@@ -3479,8 +3490,7 @@ def main(
                     raise UpdaterError("--mode is required in non-interactive mode (app, ide, or agent)")
                 mode = _prompt_install_mode(input_fn, stdout)
             variant_key = normalize_variant(mode)
-            lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
-            with lock_ctx:
+            with _maybe_lock(resolved_paths.lock_path, enabled=not args.dry_run):
                 rc, completed = _install_or_update_variant(
                     variant_key,
                     resolved_paths,
@@ -3522,9 +3532,7 @@ def main(
             else:
                 explicit_target = normalize_variant(args.mode)
 
-            lock = None if args.dry_run else FileLock(resolved_paths.lock_path)
-            lock_ctx = contextlib.nullcontext() if lock is None else lock
-            with lock_ctx:
+            with _maybe_lock(resolved_paths.lock_path, enabled=not args.dry_run) as lock:
                 if explicit_target is None:
                     targets = [
                         key for key in VARIANTS if get_installed_version(key, resolved_paths)[0] is not None
@@ -3579,9 +3587,7 @@ def main(
         if args.command == "uninstall":
             targets = _resolve_uninstall_targets(args, is_tty=tty, input_fn=input_fn, out=stdout)
 
-            lock = None if args.dry_run else FileLock(resolved_paths.lock_path)
-            lock_ctx = contextlib.nullcontext() if lock is None else lock
-            with lock_ctx:
+            with _maybe_lock(resolved_paths.lock_path, enabled=not args.dry_run) as lock:
                 try:
                     rc = uninstall_variants(
                         targets,

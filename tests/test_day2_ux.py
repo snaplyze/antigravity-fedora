@@ -591,6 +591,31 @@ class TestSystemdTimerLifecycle(BaseDay2TestCase):
                 self.assertIn(f"Enabled: {exp_enabled}", out_ts.getvalue())
                 self.assertIn(f"Active: {exp_active}", out_ts.getvalue())
 
+    def test_install_timer_unchanged_units_missing_systemctl_and_write_if_changed_oserror(
+        self,
+    ) -> None:
+        # 1. Pre-existing identical unit files + missing systemctl -> warns and returns False
+        cli.atomic_write_bytes(
+            self.paths.service_unit_path, cli.render_service_unit().encode("utf-8"), mode=0o644
+        )
+        cli.atomic_write_bytes(
+            self.paths.timer_unit_path, cli.render_timer_unit().encode("utf-8"), mode=0o644
+        )
+
+        def missing_systemctl(_cmd, **_kwargs):
+            raise FileNotFoundError("systemctl")
+
+        out = io.StringIO()
+        self.assertFalse(cli.install_timer(self.paths, run_cmd=missing_systemctl, out=out))
+        self.assertIn("'systemctl' not found", out.getvalue())
+
+        # 2. _write_if_changed handles OSError when reading existing file and still writes
+        target = self.root / "unit.service"
+        target.write_bytes(b"old")
+        with mock.patch.object(Path, "read_bytes", side_effect=OSError("unreadable")):
+            self.assertTrue(cli._write_if_changed(target, b"new", mode=0o644))
+        self.assertEqual(target.read_bytes(), b"new")
+
 
 class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
     def test_nm_online_offline_exits_zero_without_http(self) -> None:
@@ -810,7 +835,7 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
                     machine="x86_64",
                     urlopen=urlopen,
                     disk_usage=self.ok_disk,
-                    run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
+                    run_cmd=lambda cmd, _rec=recorded, **_kw: _rec.append(list(cmd)) or fake_completed(cmd, 0),
                     which=lambda name: f"/usr/bin/{name}",
                     out=io.StringIO(),
                     env={},
@@ -823,6 +848,66 @@ class TestOfflineGuardAndBackgroundResilience(BaseDay2TestCase):
                 self.assertNotIn(cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64"), seen)
                 self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.37.0")
                 self.assertEqual(cli.get_installed_version("ide", self.paths)[0], "custom")
+
+    def test_is_online_oserror_and_background_check_partial_variant_errors(self) -> None:
+        # 1. is_online fails open when nm-online invocation raises OSError
+        self.nm_online.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        def raise_oserror(_cmd, **_kwargs):
+            raise OSError("exec failed")
+
+        self.assertTrue(cli.is_online(self.paths, run_cmd=raise_oserror))
+        self.nm_online.unlink()
+
+        # 2. Upstream resolution failure for app does not block notification for ide
+        self._seed_installed("app", "2.35.0")
+        self._seed_installed("ide", "2.8.0")
+        ide_r, _ = ide_routes("2.9.0")
+        urlopen_ide, _ = make_router(ide_r)
+
+        def app_fails_ide_ok(req: object, timeout: int = 30, context: object = None) -> FakeResponse:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url == cli.HUB_RELEASES_URL:
+                raise urllib.error.URLError("hub unreachable")
+            return urlopen_ide(req, timeout=timeout, context=context)
+
+        out_partial = io.StringIO()
+        recorded: list[list[str]] = []
+        rc_partial = cli.main(
+            ["background-check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=app_fails_ide_ok,
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
+            which=lambda name: "/usr/bin/notify-send" if name == "notify-send" else None,
+            out=out_partial,
+            env={},
+            is_tty=False,
+        )
+        self.assertEqual(rc_partial, 0)
+        self.assertIn("Background check skipped app:", out_partial.getvalue())
+        self.assertEqual(cli.load_state(self.paths)["last_notified"], {"ide": "2.9.0"})
+
+        # 3. auto_update failure for app prints message and still auto-updates ide
+        cli.save_config(self.paths, {"timer_enabled": True, "auto_update": True})
+        bad_hub_r, _ = hub_routes("2.36.0", tarball=b"not-a-tarball")
+        urlopen_mixed, _ = make_router({**bad_hub_r, **ide_r})
+        out_auto = io.StringIO()
+        rc_auto = cli.main(
+            ["background-check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_mixed,
+            disk_usage=self.ok_disk,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 0),
+            out=out_auto,
+            env={},
+            is_tty=False,
+        )
+        self.assertEqual(rc_auto, 0)
+        self.assertIn("Background auto-update failed for app:", out_auto.getvalue())
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.35.0")
+        self.assertEqual(cli.get_installed_version("ide", self.paths)[0], "2.9.0")
 
 
 class TestNotificationDedupAndDispatch(BaseDay2TestCase):
@@ -1101,6 +1186,38 @@ class TestNotificationDedupAndDispatch(BaseDay2TestCase):
         self.assertTrue(ok_fb)
         self.assertEqual(recorded_fb[0][-3], "--")
 
+    def test_dispatch_notification_oserror_fallback_and_notify_send_oserror(self) -> None:
+        # 1. systemd-run raising OSError falls back cleanly to direct notify-send
+        recorded: list[list[str]] = []
+
+        def sr_oserror_notify_ok(cmd, **_kwargs):
+            recorded.append(list(cmd))
+            if cmd[0] == "systemd-run":
+                raise OSError("systemd-run exec error")
+            return fake_completed(cmd, 0)
+
+        which_both = lambda name: f"/usr/bin/{name}" if name in {"notify-send", "systemd-run"} else None
+        ok_fb = cli.dispatch_update_notification(
+            {"app": "2.36.0"},
+            self.paths,
+            run_cmd=sr_oserror_notify_ok,
+            which=which_both,
+        )
+        self.assertTrue(ok_fb)
+        self.assertEqual([c[0] for c in recorded], ["systemd-run", "notify-send"])
+
+        # 2. Fallback notify-send raising OSError returns False cleanly
+        def notify_oserror(_cmd, **_kwargs):
+            raise OSError("notify-send exec error")
+
+        ok_fail = cli.dispatch_update_notification(
+            {"app": "2.36.0"},
+            self.paths,
+            run_cmd=notify_oserror,
+            which=lambda name: "/usr/bin/notify-send" if name == "notify-send" else None,
+        )
+        self.assertFalse(ok_fail)
+
     def test_notify_wait_sh_behavioral_click_dismiss_and_shell_injection_safety(self) -> None:
         mock_bin = self.root / "notify-bin"
         mock_bin.mkdir()
@@ -1274,21 +1391,37 @@ class TestNotifyWaitTerminalAndDesktopAction(BaseDay2TestCase):
         self.assertEqual(rc_timeout, 0)
         self.assertEqual(spawned, [])
 
+        # Missing notify-send (FileNotFoundError) exits 0 without launching terminal
+        def missing_notify(_cmd, **_kw):
+            raise FileNotFoundError("notify-send")
+
+        rc_missing = cli.cmd_notify_wait(
+            "app",
+            "Update",
+            "Body",
+            "antigravity",
+            self.paths,
+            run_cmd=missing_notify,
+            which=which_ptyxis,
+            popen=fake_popen,
+        )
+        self.assertEqual(rc_missing, 0)
+        self.assertEqual(spawned, [])
+
     def test_notify_wait_rejects_non_positive_timeout_and_passes_double_dash(self) -> None:
         recorded: list[list[str]] = []
 
         for bad_timeout in (0, -5, True, False):
-            with self.subTest(timeout=bad_timeout):
-                with self.assertRaises(cli.UpdaterError):
-                    cli.cmd_notify_wait(
-                        "app",
-                        "Summary",
-                        "Body",
-                        "antigravity",
-                        self.paths,
-                        timeout=bad_timeout,
-                        run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
-                    )
+            with self.subTest(timeout=bad_timeout), self.assertRaises(cli.UpdaterError):
+                cli.cmd_notify_wait(
+                    "app",
+                    "Summary",
+                    "Body",
+                    "antigravity",
+                    self.paths,
+                    timeout=bad_timeout,
+                    run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
+                )
         self.assertEqual(recorded, [])
 
         for bad_arg in ("0", "-10"):
@@ -1503,6 +1636,13 @@ class TestOptInAutoUpdate(BaseDay2TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(json.loads(out.getvalue()), {"timer_enabled": True, "auto_update": False})
                 self.assertIn("Warning:", err.getvalue())
+
+        # Partial config (single key present) keeps default for the omitted key
+        self.paths.config_path.write_text('{"auto_update": true}\n', encoding="utf-8")
+        err_partial = io.StringIO()
+        loaded_partial = cli.load_config(self.paths, err=err_partial)
+        self.assertEqual(loaded_partial, {"timer_enabled": True, "auto_update": True})
+        self.assertEqual(err_partial.getvalue(), "")
 
     def test_auto_update_swaps_atomically_when_not_running(self) -> None:
         self._seed_installed("app", "2.35.0")

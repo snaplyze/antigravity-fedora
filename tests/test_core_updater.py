@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import email.message
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -15,6 +16,8 @@ import re
 import signal
 import ssl
 import stat
+import struct
+import tarfile
 import threading
 import unittest
 import urllib.error
@@ -501,6 +504,75 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         self.assertEqual(seen, [cli.IDE_RELEASES_URL, api_url])
         self.assertIn(dl_url, out_dry.getvalue())
 
+    def test_extract_release_record_and_ide_api_error_branches(self) -> None:
+        with self.assertRaises(cli.UpdaterError):
+            cli.normalize_variant("bogus")
+
+        bad_payloads = (
+            ("non_dict_list", [1, "bad"]),
+            ("empty_list", []),
+            ("list_non_str_version", [{"version": 123, "execution_id": "1"}]),
+            ("list_no_valid_entries", [{"version": "invalid", "execution_id": "1"}]),
+            ("list_missing_exec_id", [{"version": "2.36.0", "execution_id": "bad"}]),
+            ("unexpected_type", 42),
+        )
+        for label, payload in bad_payloads:
+            with self.subTest(payload=label), self.assertRaises(cli.UpdaterError):
+                cli._extract_release_record(payload, "https://example.com/releases")
+
+        api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        bad_ide_apis = (
+            ("non_dict", json.dumps(["not-a-dict"]).encode()),
+            ("missing_url", json.dumps({"sha256hash": "a" * 64}).encode()),
+        )
+        for label, body in bad_ide_apis:
+            with self.subTest(ide_api=label):
+                urlopen, _ = make_router({api_url: (body, None)})
+                with self.assertRaises(cli.UpdaterError):
+                    cli._resolve_ide_download("2.9.0", "linux-x64", urlopen=urlopen)
+
+        with self.assertRaises(cli.UpdaterError):
+            cli._ensure_release_download("app", cli.ReleaseInfo(version="2.36.0", url=""))
+
+    def test_install_custom_url_versioned_and_versionless(self) -> None:
+        tarball = build_hub_tarball()
+        versioned_url = "https://example.com/builds/2.36.0/Antigravity.tar.gz"
+        versionless_url = "https://example.com/Antigravity.tar.gz"
+        urlopen, _ = make_router(
+            {
+                versioned_url: (tarball, {"Content-Length": str(len(tarball))}),
+                versionless_url: (tarball, {"Content-Length": str(len(tarball))}),
+            }
+        )
+
+        rc1 = cli.main(
+            ["install", "--mode", "app", "--url", versioned_url, "--no-timer"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
+
+        rc2 = cli.main(
+            ["install", "--mode", "app", "--url", versionless_url, "--no-timer"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "custom")
+
 
 class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
     def test_hub_missing_content_length_truncated_and_corrupt_gzip(self) -> None:
@@ -571,10 +643,84 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
     def test_extract_tarball_missing_tar_raises_updater_error(self) -> None:
         archive = self.root / "dummy.tar.gz"
         archive.write_bytes(b"")
-        with mock.patch.object(cli.subprocess, "run", side_effect=FileNotFoundError("tar")):
-            with self.assertRaises(cli.UpdaterError) as ctx:
-                cli.extract_tarball(archive, self.root / "extract")
+        with (
+            mock.patch.object(cli.subprocess, "run", side_effect=FileNotFoundError("tar")),
+            self.assertRaises(cli.UpdaterError) as ctx,
+        ):
+            cli.extract_tarball(archive, self.root / "extract")
         self.assertIn("tar", str(ctx.exception))
+
+    def test_download_invalid_content_length_and_multi_chunk_over_64kib(self) -> None:
+        # 1. _read_bounded ignores non-numeric Content-Length and still reads valid JSON
+        urlopen_cl, _ = make_router(
+            {"https://example.com/meta": (b'{"ok": true}', {"Content-Length": "not-a-number"})}
+        )
+        self.assertEqual(
+            cli.http_get_json("https://example.com/meta", urlopen=urlopen_cl),
+            {"ok": True},
+        )
+
+        # 2. download_and_verify rejects non-numeric, zero, and negative Content-Length
+        url = "https://example.com/pkg.tar.gz"
+        for bad_cl in ("abc", "0", "-5"):
+            with self.subTest(content_length=bad_cl):
+                urlopen_bad, _ = make_router({url: (b"data", {"Content-Length": bad_cl})})
+                with self.assertRaises(cli.UpdaterError):
+                    cli.download_and_verify(
+                        url, self.root / f"bad-{bad_cl}.bin", urlopen=urlopen_bad
+                    )
+
+        # 3. Multi-chunk download > DOWNLOAD_CHUNK_SIZE (64 KiB) streams across multiple reads
+        big_payload = (b"0123456789abcdef" * 4096) * 2 + b"tail-bytes"  # > 128 KiB
+        self.assertGreater(len(big_payload), cli.DOWNLOAD_CHUNK_SIZE * 2)
+        expected_sha = hashlib.sha256(big_payload).hexdigest()
+        urlopen_big, _ = make_router(
+            {url: (big_payload, {"Content-Length": str(len(big_payload))})}
+        )
+        dest = self.root / "big.bin"
+        digest = cli.download_and_verify(url, dest, expected_sha256=expected_sha, urlopen=urlopen_big)
+        self.assertEqual(digest, expected_sha)
+        self.assertEqual(dest.read_bytes(), big_payload)
+
+    def test_extract_tarball_flat_archive_multi_root_and_missing_binary(self) -> None:
+        # 1. Flat tarball with no top-level directory fails cleanly
+        flat_path = self.root / "flat.tar.gz"
+        with tarfile.open(flat_path, mode="w:gz") as tf:
+            data = b"just a file"
+            info = tarfile.TarInfo("lonely.txt")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        with self.assertRaises(cli.UpdaterError) as flat_ctx:
+            cli.extract_tarball(flat_path, self.root / "extract-flat")
+        self.assertIn("top-level directory", str(flat_ctx.exception))
+
+        # 2. Multi-entry root archive returns the lexicographically first directory
+        multi_path = self.root / "multi.tar.gz"
+        with tarfile.open(multi_path, mode="w:gz") as tf:
+            for member in ("z-dir/file.txt", "a-dir/file.txt"):
+                info = tarfile.TarInfo(member)
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"x"))
+        chosen = cli.extract_tarball(multi_path, self.root / "extract-multi")
+        self.assertEqual(chosen.name, "a-dir")
+
+        # 3. Bundle missing expected variant binary raises UpdaterError and cleans staging
+        bad_tarball = build_hub_tarball(binary_name="wrong-binary-name")
+        routes, _ = hub_routes("2.36.0", "1", tarball=bad_tarball)
+        urlopen, _ = make_router(routes)
+        with self.assertRaises(cli.UpdaterError) as bin_ctx:
+            cli.install_or_update_variant(
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
+        self.assertIn("Expected binary 'antigravity' not found", str(bin_ctx.exception))
+        self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
     def test_ide_sha256_valid_and_mismatch_preserves_current(self) -> None:
         # Pre-existing v1 install
@@ -735,9 +881,11 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             resp.msg = "Found"
             return resp
 
-        with mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_open):
-            with self.assertRaises(cli.UpdaterError) as ctx:
-                cli._open_url("https://example.com/start")
+        with (
+            mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_open),
+            self.assertRaises(cli.UpdaterError) as ctx,
+        ):
+            cli._open_url("https://example.com/start")
         self.assertIn("Refusing non-HTTPS URL", str(ctx.exception))
 
     def test_open_url_closes_http_error_response(self) -> None:
@@ -877,12 +1025,11 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
     def test_http_io_errors_regex_bounds_and_save_state_error_wrapping(self) -> None:
         # 1. _open_url wraps HTTPException and ConnectionResetError
         for exc in (http.client.BadStatusLine("bad"), ConnectionResetError("reset")):
-            with self.subTest(open_exc=type(exc).__name__):
-                with self.assertRaises(cli.UpdaterError):
-                    cli._open_url(
-                        "https://example.com/test",
-                        urlopen=lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e),
-                    )
+            with self.subTest(open_exc=type(exc).__name__), self.assertRaises(cli.UpdaterError):
+                cli._open_url(
+                    "https://example.com/test",
+                    urlopen=lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e),
+                )
 
         # 2. _read_bounded and download_and_verify wrap IncompleteRead & ConnectionResetError
         class FailingReadResponse:
@@ -940,9 +1087,11 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             cli.resolve_upstream("app", machine="x86_64", urlopen=urlopen_exec)
 
         # 4. save_state wraps OSError in UpdaterError; _clear_notified_variant suppresses UpdaterError
-        with mock.patch.object(cli, "atomic_write_bytes", side_effect=PermissionError("ro")):
-            with self.assertRaises(cli.UpdaterError):
-                cli.save_state(self.paths, {"last_notified": {"app": "2.36.0"}})
+        with (
+            mock.patch.object(cli, "atomic_write_bytes", side_effect=PermissionError("ro")),
+            self.assertRaises(cli.UpdaterError),
+        ):
+            cli.save_state(self.paths, {"last_notified": {"app": "2.36.0"}})
 
         cli.save_state(self.paths, {"last_notified": {"app": "2.36.0"}})
         with mock.patch.object(cli, "atomic_write_bytes", side_effect=PermissionError("ro")):
@@ -1137,10 +1286,12 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertFalse(v1_dir.exists())
 
     def test_file_lock_blocks_concurrent_holder_and_succeeds_after_release(self) -> None:
-        with cli.FileLock(self.paths.lock_path):
-            with self.assertRaises(cli.LockError):
-                with cli.FileLock(self.paths.lock_path):
-                    pass
+        with (
+            cli.FileLock(self.paths.lock_path),
+            self.assertRaises(cli.LockError),
+            cli.FileLock(self.paths.lock_path),
+        ):
+            pass
         with cli.FileLock(self.paths.lock_path):
             pass
 
@@ -1164,10 +1315,12 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 real_flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         try:
-            with mock.patch.object(cli.fcntl, "flock", side_effect=racing_flock):
-                with self.assertRaises(cli.LockError):
-                    with cli.FileLock(lock_path):
-                        pass
+            with (
+                mock.patch.object(cli.fcntl, "flock", side_effect=racing_flock),
+                self.assertRaises(cli.LockError),
+                cli.FileLock(lock_path),
+            ):
+                pass
             self.assertTrue(injected)
         finally:
             if holder_fd is not None:
@@ -1182,10 +1335,12 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 raise FileNotFoundError(str(path))
             return real_stat(path, *args, **kwargs)
 
-        with mock.patch.object(cli.os, "stat", side_effect=vanishing_stat):
-            with self.assertRaises(cli.LockError):
-                with cli.FileLock(lock_path):
-                    pass
+        with (
+            mock.patch.object(cli.os, "stat", side_effect=vanishing_stat),
+            self.assertRaises(cli.LockError),
+            cli.FileLock(lock_path),
+        ):
+            pass
 
         # remove_on_exit unlinks lock_path and rmdirs parent strictly before LOCK_UN/close.
         unlock_saw_removed: list[bool] = []
@@ -1195,9 +1350,11 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 unlock_saw_removed.append(not lock_path.exists() and not lock_path.parent.exists())
             real_flock(fd, op)
 
-        with mock.patch.object(cli.fcntl, "flock", side_effect=spy_flock):
-            with cli.FileLock(lock_path, remove_on_exit=True):
-                self.assertTrue(lock_path.exists())
+        with (
+            mock.patch.object(cli.fcntl, "flock", side_effect=spy_flock),
+            cli.FileLock(lock_path, remove_on_exit=True),
+        ):
+            self.assertTrue(lock_path.exists())
         self.assertEqual(unlock_saw_removed, [True])
         self.assertFalse(lock_path.exists())
         self.assertFalse(lock_path.parent.exists())
@@ -1205,16 +1362,17 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
     def test_file_lock_oserror_on_open_or_mkdir_raises_updater_error(self) -> None:
         # lock_path pointing to an existing directory triggers IsADirectoryError -> UpdaterError
         self.paths.lock_path.mkdir(parents=True, exist_ok=True)
-        with self.assertRaises(cli.UpdaterError) as ctx:
-            with cli.FileLock(self.paths.lock_path):
-                pass
+        with self.assertRaises(cli.UpdaterError) as ctx, cli.FileLock(self.paths.lock_path):
+            pass
         self.assertNotIsInstance(ctx.exception, cli.LockError)
         self.paths.lock_path.rmdir()
 
-        with mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")):
-            with self.assertRaises(cli.UpdaterError) as ctx_mkdir:
-                with cli.FileLock(self.paths.lock_path):
-                    pass
+        with (
+            mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")),
+            self.assertRaises(cli.UpdaterError) as ctx_mkdir,
+            cli.FileLock(self.paths.lock_path),
+        ):
+            pass
         self.assertNotIsInstance(ctx_mkdir.exception, cli.LockError)
 
     def test_file_lock_retries_when_parent_vanishes_before_open(self) -> None:
@@ -1230,10 +1388,50 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 raise FileNotFoundError(2, "No such file or directory", str(path))
             return real_open(path, flags, mode)
 
-        with mock.patch.object(cli.os, "open", side_effect=open_after_rmdir):
-            with cli.FileLock(lock_path):
-                self.assertTrue(lock_path.exists())
+        with mock.patch.object(cli.os, "open", side_effect=open_after_rmdir), cli.FileLock(lock_path):
+            self.assertTrue(lock_path.exists())
         self.assertEqual(attempts, 1)
+
+    def test_file_lock_uncommon_oserrors_and_exit_noop(self) -> None:
+        lock_path = self.paths.lock_path
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. FileNotFoundError on os.open while parent still exists -> UpdaterError
+        with (
+            mock.patch.object(cli.os, "open", side_effect=FileNotFoundError("dangling")),
+            self.assertRaises(cli.UpdaterError) as ctx_fnf,
+            cli.FileLock(lock_path),
+        ):
+            pass
+        self.assertNotIsInstance(ctx_fnf.exception, cli.LockError)
+
+        # 2. Non-contention flock OSError (ENOLCK) -> UpdaterError
+        with (
+            mock.patch.object(cli.fcntl, "flock", side_effect=OSError(errno.ENOLCK, "no locks")),
+            self.assertRaises(cli.UpdaterError) as ctx_flock,
+            cli.FileLock(lock_path),
+        ):
+            pass
+        self.assertNotIsInstance(ctx_flock.exception, cli.LockError)
+
+        # 3. Non-FNF OSError on os.stat during lock verification -> UpdaterError
+        real_stat = os.stat
+
+        def deny_lock_stat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> os.stat_result:
+            if Path(path) == lock_path:
+                raise PermissionError("stat denied")
+            return real_stat(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(cli.os, "stat", side_effect=deny_lock_stat),
+            self.assertRaises(cli.UpdaterError) as ctx_stat,
+            cli.FileLock(lock_path),
+        ):
+            pass
+        self.assertNotIsInstance(ctx_stat.exception, cli.LockError)
+
+        # 4. Calling __exit__ when lock was never entered is a safe no-op
+        cli.FileLock(lock_path).__exit__(None, None, None)
 
     def test_atomic_write_bytes_o_excl_mode_0600_under_umask_022_and_fchmod(self) -> None:
         old_umask = os.umask(0o022)
@@ -1278,18 +1476,22 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         # 1. atomic_write_bytes cleans .tmp and preserves original on KeyboardInterrupt
         target_file = self.root / "ki" / "state.json"
         cli.atomic_write_bytes(target_file, b"original", mode=0o600)
-        with mock.patch.object(cli.os, "fsync", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                cli.atomic_write_bytes(target_file, b"updated", mode=0o600)
+        with (
+            mock.patch.object(cli.os, "fsync", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            cli.atomic_write_bytes(target_file, b"updated", mode=0o600)
         self.assertEqual(target_file.read_bytes(), b"original")
         self.assertEqual([p for p in target_file.parent.iterdir() if p.name.endswith(".tmp")], [])
 
         # 2. atomic_symlink cleans .tmp and preserves original on KeyboardInterrupt
         link_path = self.root / "ki" / "current"
         cli.atomic_symlink("old-target", link_path)
-        with mock.patch.object(cli.os, "replace", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                cli.atomic_symlink("new-target", link_path)
+        with (
+            mock.patch.object(cli.os, "replace", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            cli.atomic_symlink("new-target", link_path)
         self.assertEqual(os.readlink(link_path), "old-target")
         self.assertEqual([p for p in link_path.parent.iterdir() if p.name.endswith(".tmp")], [])
 
@@ -1351,19 +1553,21 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                         raise OSError(f"simulated failure on {link_path}")
                     real_atomic_symlink(target, link_path)
 
-                with mock.patch.object(cli, "atomic_symlink", side_effect=fail_symlink):
-                    with self.assertRaises(OSError):
-                        cli.install_or_update_variant(
-                            "app",
-                            self.paths,
-                            force=True,
-                            machine="x86_64",
-                            urlopen=urlopen,
-                            disk_usage=self.ok_disk,
-                            env={},
-                            is_tty=False,
-                            out=io.StringIO(),
-                        )
+                with (
+                    mock.patch.object(cli, "atomic_symlink", side_effect=fail_symlink),
+                    self.assertRaises(OSError),
+                ):
+                    cli.install_or_update_variant(
+                        "app",
+                        self.paths,
+                        force=True,
+                        machine="x86_64",
+                        urlopen=urlopen,
+                        disk_usage=self.ok_disk,
+                        env={},
+                        is_tty=False,
+                        out=io.StringIO(),
+                    )
 
                 self.assertTrue(marker.is_file())
                 self.assertEqual(marker.read_text(encoding="utf-8"), "keep-me\n")
@@ -1394,18 +1598,20 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 raise OSError("bin symlink failed")
             real_atomic_symlink(target, link_path)
 
-        with mock.patch.object(cli, "atomic_symlink", side_effect=fail_bin_symlink):
-            with self.assertRaises(OSError):
-                cli.install_or_update_variant(
-                    "app",
-                    self.paths,
-                    machine="x86_64",
-                    urlopen=urlopen_37,
-                    disk_usage=self.ok_disk,
-                    env={},
-                    is_tty=False,
-                    out=io.StringIO(),
-                )
+        with (
+            mock.patch.object(cli, "atomic_symlink", side_effect=fail_bin_symlink),
+            self.assertRaises(OSError),
+        ):
+            cli.install_or_update_variant(
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_37,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
         self.assertEqual(
             os.readlink(self.paths.current_link("app")), str(Path("versions") / "2.36.0")
         )
@@ -1478,18 +1684,20 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 raise OSError("icon write failed")
             real_atomic_write(dest_path, data, mode=mode)
 
-        with mock.patch.object(cli, "atomic_write_bytes", side_effect=fail_icon_write):
-            with self.assertRaises(OSError):
-                cli.install_or_update_variant(
-                    "app",
-                    self.paths,
-                    machine="x86_64",
-                    urlopen=urlopen2,
-                    disk_usage=self.ok_disk,
-                    env={},
-                    is_tty=False,
-                    out=io.StringIO(),
-                )
+        with (
+            mock.patch.object(cli, "atomic_write_bytes", side_effect=fail_icon_write),
+            self.assertRaises(OSError),
+        ):
+            cli.install_or_update_variant(
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen2,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
         self.assertEqual(
             os.readlink(self.paths.current_link("app")), str(Path("versions") / "2.35.0")
         )
@@ -1498,20 +1706,22 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
         # 2. Desktop integration failure rolls back both swap and already-written new icon
-        with mock.patch.object(
-            cli, "write_desktop_integration", side_effect=OSError("desktop write failed")
+        with (
+            mock.patch.object(
+                cli, "write_desktop_integration", side_effect=OSError("desktop write failed")
+            ),
+            self.assertRaises(OSError),
         ):
-            with self.assertRaises(OSError):
-                cli.install_or_update_variant(
-                    "app",
-                    self.paths,
-                    machine="x86_64",
-                    urlopen=urlopen2,
-                    disk_usage=self.ok_disk,
-                    env={},
-                    is_tty=False,
-                    out=io.StringIO(),
-                )
+            cli.install_or_update_variant(
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen2,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
         self.assertEqual(
             os.readlink(self.paths.current_link("app")), str(Path("versions") / "2.35.0")
         )
@@ -1525,20 +1735,22 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         urlopen_ide, _ = make_router(ide_r)
 
         # 1. Fresh install failure in write_desktop_integration removes newly created icon and links
-        with mock.patch.object(
-            cli, "write_desktop_integration", side_effect=OSError("desktop fail")
+        with (
+            mock.patch.object(
+                cli, "write_desktop_integration", side_effect=OSError("desktop fail")
+            ),
+            self.assertRaises(OSError),
         ):
-            with self.assertRaises(OSError):
-                cli.install_or_update_variant(
-                    "ide",
-                    self.paths,
-                    machine="x86_64",
-                    urlopen=urlopen_ide,
-                    disk_usage=self.ok_disk,
-                    env={},
-                    is_tty=False,
-                    out=io.StringIO(),
-                )
+            cli.install_or_update_variant(
+                "ide",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_ide,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
         self.assertFalse(self.paths.icon_path("ide").exists())
         self.assertFalse(self.paths.current_link("ide").is_symlink())
         self.assertFalse(self.paths.bin_link("ide").is_symlink())
@@ -1553,18 +1765,20 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         orig_legacy_content = "[Desktop Entry]\nExec=/usr/share/antigravity/ide\n"
         ide_desktop.write_text(orig_legacy_content, encoding="utf-8")
 
-        with mock.patch.object(cli, "_refresh_desktop_caches", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                cli.install_or_update_variant(
-                    "ide",
-                    self.paths,
-                    machine="x86_64",
-                    urlopen=urlopen_ide,
-                    disk_usage=self.ok_disk,
-                    env={},
-                    is_tty=False,
-                    out=io.StringIO(),
-                )
+        with (
+            mock.patch.object(cli, "_refresh_desktop_caches", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            cli.install_or_update_variant(
+                "ide",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_ide,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
         self.assertEqual(ide_desktop.read_text(encoding="utf-8"), orig_legacy_content)
         self.assertFalse(ide_legacy.exists())
         self.assertFalse(self.paths.icon_path("ide").exists())
@@ -1577,6 +1791,96 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         regular_file.write_text("do not delete\n", encoding="utf-8")
         cli._restore_symlink(regular_file, None)
         self.assertTrue(regular_file.is_file())
+
+    def test_atomic_tmp_cleanup_swap_rename_fallback_and_existing_legacy_rollback(self) -> None:
+        # 1. atomic_write_bytes closes fd and unlinks .tmp when fchmod fails before fdopen
+        dest = self.root / "fchmod-fail" / "file.txt"
+        with (
+            mock.patch.object(cli.os, "fchmod", side_effect=OSError("fchmod failed")),
+            self.assertRaises(OSError),
+        ):
+            cli.atomic_write_bytes(dest, b"payload", mode=0o600)
+        self.assertFalse(dest.exists())
+        self.assertEqual(list(dest.parent.iterdir()), [])
+
+        # 2. atomic_symlink cleans .tmp on OSError during replace
+        link = self.root / "fchmod-fail" / "cur"
+        cli.atomic_symlink("orig", link)
+        with (
+            mock.patch.object(cli.os, "replace", side_effect=OSError("replace failed")),
+            self.assertRaises(OSError),
+        ):
+            cli.atomic_symlink("next", link)
+        self.assertEqual(os.readlink(link), "orig")
+        self.assertEqual([p for p in link.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+        # 3. _swap_versioned_bundle falls back to _remove_path when rollback rename fails
+        old_ver = seed_installed_variant(self.paths, "app", "2.36.0", with_binary=True)
+        (old_ver / "marker.txt").write_text("keep\n", encoding="utf-8")
+        extracted = self.root / "stage-rb" / "Antigravity"
+        extracted.mkdir(parents=True)
+        (extracted / "marker.txt").write_text("new\n", encoding="utf-8")
+
+        real_rename = os.rename
+
+        def fail_rollback_rename(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+            if Path(src) == old_ver and Path(dst) == extracted:
+                raise OSError("EXDEV on rollback")
+            real_rename(src, dst)
+
+        with (
+            mock.patch.object(cli.os, "rename", side_effect=fail_rollback_rename),
+            self.assertRaises(RuntimeError),
+        ):
+            cli._swap_versioned_bundle(
+                "app",
+                "2.36.0",
+                extracted,
+                self.paths,
+                post_swap=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+            )
+        self.assertEqual((old_ver / "marker.txt").read_text(encoding="utf-8"), "keep\n")
+        self.assertEqual(
+            [p.name for p in self.paths.versions_dir("app").iterdir() if ".bak-" in p.name], []
+        )
+
+        # 4. _integrate rollback restores pre-existing -legacy.desktop if modified before failure
+        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        ide_legacy = self.paths.applications_dir / "antigravity-ide-legacy.desktop"
+        orig_legacy = b"[Desktop Entry]\nName=Original Legacy\nExec=/usr/share/antigravity/ide\n"
+        ide_legacy.write_bytes(orig_legacy)
+        ide_r, _ = ide_routes("2.9.0", exec_id=None)
+        urlopen_ide, _ = make_router(ide_r)
+
+        def mutate_legacy_then_fail(_variant_key: str, _paths: object, **_kw: object) -> bool:
+            ide_legacy.write_bytes(b"corrupted-legacy")
+            raise OSError("desktop integration failed")
+
+        with (
+            mock.patch.object(cli, "write_desktop_integration", side_effect=mutate_legacy_then_fail),
+            self.assertRaises(OSError),
+        ):
+            cli.install_or_update_variant(
+                "ide",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_ide,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
+        self.assertEqual(ide_legacy.read_bytes(), orig_legacy)
+
+        # 5. _prune_old_versions handles absent dir and file-only candidates without /proc scan
+        cli._prune_old_versions(self.root / "no-such-versions", keep_name="1.0.0")
+        file_only_vers = self.root / "file-only-versions"
+        file_only_vers.mkdir()
+        stray = file_only_vers / "leftover.tmp"
+        stray.write_text("x", encoding="utf-8")
+        cli._prune_old_versions(file_only_vers, keep_name="1.0.0", proc_root=self.proc_root)
+        self.assertFalse(stray.exists())
+        self.assertFalse(cli._remove_path(self.root / "no-such-path"))
 
     def test_version_txt_uses_atomic_write_and_fsync(self) -> None:
         routes, _ = hub_routes("2.36.0", "3")
@@ -1633,19 +1937,21 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                     os.kill(os.getpid(), _sig)
                     raise AssertionError(f"{_sig.name} handler should have raised SystemExit")
 
-                with mock.patch.object(cli, "extract_tarball", side_effect=send_signal):
-                    with self.assertRaises(SystemExit) as ctx:
-                        cli.main(
-                            ["install", "--mode", "app"],
-                            paths=self.paths,
-                            machine="x86_64",
-                            urlopen=urlopen,
-                            disk_usage=self.ok_disk,
-                            env={},
-                            is_tty=False,
-                            out=io.StringIO(),
-                            err=io.StringIO(),
-                        )
+                with (
+                    mock.patch.object(cli, "extract_tarball", side_effect=send_signal),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    cli.main(
+                        ["install", "--mode", "app"],
+                        paths=self.paths,
+                        machine="x86_64",
+                        urlopen=urlopen,
+                        disk_usage=self.ok_disk,
+                        env={},
+                        is_tty=False,
+                        out=io.StringIO(),
+                        err=io.StringIO(),
+                    )
 
                 self.assertEqual(ctx.exception.code, 128 + sig)
                 self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
@@ -2007,6 +2313,49 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
             cli._cleanup_legacy_user_dirs("app", self.paths)
             self.assertEqual(proc_scans, 0)
 
+    def test_proc_helpers_unreadable_proc_empty_keys_and_symlink_roots(self) -> None:
+        # 1. _collect_proc_exe_targets ignores non-numeric dirs, vanished exe, and missing proc_root
+        (self.proc_root / "not-numeric").mkdir()
+        (self.proc_root / "555").mkdir()  # no exe symlink
+        self._add_fake_proc(666, "/usr/bin/env")
+        self.assertEqual(cli._collect_proc_exe_targets(self.proc_root), ["/usr/bin/env"])
+        self.assertEqual(cli._collect_proc_exe_targets(self.root / "no-proc"), [])
+
+        # 2. find_running_pids_by_variant handles empty keys and missing proc_root
+        self.assertEqual(cli.find_running_pids_by_variant([], self.paths), {})
+        missing_proc_paths = dataclasses.replace(self.paths, proc_root=self.root / "no-proc")
+        self.assertEqual(
+            cli.find_running_pids_by_variant(["app"], missing_proc_paths), {"app": []}
+        )
+
+        # 3. _dir_roots includes resolved target for symlinks and degrades on OSError
+        real_dir = self.root / "real-dir"
+        real_dir.mkdir()
+        sym_dir = self.root / "sym-dir"
+        os.symlink(real_dir, sym_dir)
+        roots = cli._dir_roots(sym_dir)
+        self.assertIn(str(sym_dir), roots)
+        self.assertIn(str(real_dir.resolve()), roots)
+        with mock.patch.object(Path, "resolve", side_effect=OSError("loop")):
+            self.assertEqual(cli._dir_roots(sym_dir), [str(sym_dir)])
+
+        # 4. get_installed_version skips unreadable version.txt; _handle_running_processes handles []
+        seed_installed_variant(self.paths, "app", "2.35.0", with_binary=False)
+        with mock.patch.object(Path, "read_text", side_effect=OSError("io fail")):
+            self.assertEqual(cli.get_installed_version("app", self.paths), (None, None))
+        self.assertTrue(
+            cli._handle_running_processes(
+                "app",
+                self.paths,
+                defer_if_running=True,
+                assume_yes=False,
+                is_tty=False,
+                input_fn=input,
+                out=io.StringIO(),
+                pids=[],
+            )
+        )
+
 
 class TestIconExtraction(BaseUpdaterTestCase):
     def test_asar_root_and_nested_icon_extraction(self) -> None:
@@ -2110,6 +2459,85 @@ class TestIconExtraction(BaseUpdaterTestCase):
         assert located is not None
         self.assertEqual(located[1], Path("assets") / "icon.png")
 
+    def test_asar_and_ide_icon_error_branches(self) -> None:
+        # 1. Missing app.asar
+        with self.assertRaises(cli.UpdaterError) as ctx_missing:
+            cli.extract_hub_icon_from_asar(self.root / "does-not-exist.asar")
+        self.assertIn("not found", str(ctx_missing.exception))
+
+        # 2. Invalid ASAR header sizes (header_size < 8, json_size > file, payload_base > file)
+        header_cases = (
+            ("small_header", struct.pack("<IIII", 4, 4, 0, 0) + b"{}"),
+            ("json_overflow", struct.pack("<IIII", 4, 16, 12, 999) + b"{}"),
+            ("payload_overflow", struct.pack("<IIII", 4, 999, 12, 2) + b"{}"),
+        )
+        for label, raw in header_cases:
+            with self.subTest(asar_header=label):
+                p = self.root / f"{label}.asar"
+                p.write_bytes(raw)
+                with self.assertRaises(cli.UpdaterError) as ctx:
+                    cli.extract_hub_icon_from_asar(p)
+                self.assertIn("Invalid ASAR header sizes", str(ctx.exception))
+
+        # 3. Malformed UTF-8 and malformed JSON in ASAR header
+        def _pack_raw_header(raw_json: bytes, payload: bytes = b"") -> bytes:
+            pad = (4 - (len(raw_json) % 4)) % 4
+            padded = raw_json + (b"\x00" * pad)
+            header_payload_size = 4 + len(padded)
+            header_size = 4 + header_payload_size
+            return struct.pack("<IIII", 4, header_size, header_payload_size, len(raw_json)) + padded + payload
+
+        for label, raw_json in (("bad_utf8", b"\xff\xfe"), ("bad_json", b"{not-json")):
+            with self.subTest(asar_json=label):
+                p = self.root / f"{label}.asar"
+                p.write_bytes(_pack_raw_header(raw_json))
+                with self.assertRaises(cli.UpdaterError) as ctx:
+                    cli.extract_hub_icon_from_asar(p)
+                self.assertIn("Malformed ASAR header JSON", str(ctx.exception))
+
+        # 4. Non-dict header JSON or missing 'files' map
+        for label, raw_json in (("list_header", b"[]"), ("no_files", b'{"other": {}}')):
+            with self.subTest(asar_files=label):
+                p = self.root / f"{label}.asar"
+                p.write_bytes(_pack_raw_header(raw_json))
+                with self.assertRaises(cli.UpdaterError) as ctx:
+                    cli.extract_hub_icon_from_asar(p)
+                self.assertIn("missing 'files'", str(ctx.exception))
+
+        # 5. Invalid entry metadata (zero size, missing offset), invalid offset, out-of-bounds slice
+        entry_cases = (
+            ("zero_size", {"icon.png": {"size": 0, "offset": "0"}}, b"1234", "Invalid ASAR entry metadata"),
+            ("no_offset", {"icon.png": {"size": 4}}, b"1234", "Invalid ASAR entry metadata"),
+            ("bad_offset", {"icon.png": {"size": 4, "offset": "not-an-int"}}, b"1234", "Invalid ASAR offset"),
+            ("neg_offset", {"icon.png": {"size": 4, "offset": "-1"}}, b"1234", "out of bounds"),
+            ("oob_slice", {"icon.png": {"size": 100, "offset": "0"}}, b"1234", "out of bounds"),
+        )
+        for label, tree, payload, expected_msg in entry_cases:
+            with self.subTest(asar_entry=label):
+                p = self.root / f"{label}.asar"
+                p.write_bytes(build_asar(tree, payload))
+                with self.assertRaises(cli.UpdaterError) as ctx:
+                    cli.extract_hub_icon_from_asar(p)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        # 6. IDE missing code.png, non-PNG code.png, and unsupported variant
+        empty_ide = self.root / "ide-no-icon"
+        empty_ide.mkdir()
+        with self.assertRaises(cli.UpdaterError) as ctx_ide_missing:
+            cli.extract_icon("ide", empty_ide)
+        self.assertIn("IDE icon not found", str(ctx_ide_missing.exception))
+
+        bad_code_png = empty_ide / "resources" / "app" / "resources" / "linux" / "code.png"
+        bad_code_png.parent.mkdir(parents=True)
+        bad_code_png.write_bytes(b"NOT_A_PNG")
+        with self.assertRaises(cli.UpdaterError) as ctx_ide_png:
+            cli.extract_icon("ide", empty_ide)
+        self.assertIn("not a valid PNG", str(ctx_ide_png.exception))
+
+        with self.assertRaises(cli.UpdaterError) as ctx_variant:
+            cli.extract_icon("unknown", empty_ide)
+        self.assertIn("Unsupported variant", str(ctx_variant.exception))
+
 
 class TestDesktopIntegration(BaseUpdaterTestCase):
     def test_desktop_entry_content_and_v1_coexistence(self) -> None:
@@ -2195,24 +2623,70 @@ class TestDesktopIntegration(BaseUpdaterTestCase):
 
         # Control characters (\n, \r, \x00) are rejected with UpdaterError
         for bad in ("/home/u\n/bin", "/home/u\r/bin", "/home/u\x00/bin"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(cli.UpdaterError):
-                    cli._format_desktop_exec_arg(Path(bad))
+            with self.subTest(bad=bad), self.assertRaises(cli.UpdaterError):
+                cli._format_desktop_exec_arg(Path(bad))
+
+    def test_fresh_install_prints_preserved_v1_legacy_desktop_notice(self) -> None:
+        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        self.paths.desktop_path("app").write_text(
+            "[Desktop Entry]\nExec=/usr/share/antigravity/antigravity\n",
+            encoding="utf-8",
+        )
+        routes, _ = hub_routes("2.36.0", "1")
+        urlopen, _ = make_router(routes)
+        out = io.StringIO()
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=out,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "Preserved legacy v1.x launcher as antigravity-legacy.desktop.", out.getvalue()
+        )
+
 
 class TestRefreshDesktopCaches(BaseUpdaterTestCase):
     isolate_desktop_caches = False
 
-    def test_refresh_desktop_caches_passes_double_dash(self) -> None:
+    def test_refresh_desktop_caches_passes_double_dash_and_skips_when_tools_missing(self) -> None:
         hicolor = self.paths.xdg_data_home / "icons" / "hicolor"
-        hicolor.mkdir(parents=True)
         recorded: list[list[str]] = []
 
         def fake_run(cmd, **_kwargs):
             recorded.append(list(cmd))
             return fake_completed(cmd, 0)
 
-        with mock.patch.object(cli.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), mock.patch.object(
-            cli.subprocess, "run", side_effect=fake_run
+        # 1. Missing tools -> 0 calls
+        with (
+            mock.patch.object(cli.shutil, "which", return_value=None),
+            mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
+        ):
+            cli._refresh_desktop_caches(self.paths)
+        self.assertEqual(recorded, [])
+
+        # 2. Both tools present, hicolor missing -> only update-desktop-database runs
+        with (
+            mock.patch.object(cli.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
+        ):
+            cli._refresh_desktop_caches(self.paths)
+        self.assertEqual(
+            recorded,
+            [["update-desktop-database", "--", str(self.paths.applications_dir)]],
+        )
+
+        # 3. Both tools and hicolor present -> both run with '--'
+        recorded.clear()
+        hicolor.mkdir(parents=True)
+        with (
+            mock.patch.object(cli.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
         ):
             cli._refresh_desktop_caches(self.paths)
 
@@ -2497,6 +2971,179 @@ class TestSelfUpdate(BaseUpdaterTestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(seen_ok, [api_url])
+
+    def test_parse_sha256sums_comments_prefixes_and_uppercase_hex(self) -> None:
+        upper_sha = "A1B2C3D4" * 8
+        content = (
+            "\n"
+            "# release checksums\n"
+            "malformed-single-token-line\n"
+            f"{'0' * 64}  other-file\n"
+            f"{upper_sha} *./antigravity-update\n"
+        )
+        self.assertEqual(cli.parse_sha256sums(content, "antigravity-update"), upper_sha.lower())
+        self.assertEqual(
+            cli.parse_sha256sums(f"{upper_sha}  ./antigravity-update\n", "antigravity-update"),
+            upper_sha.lower(),
+        )
+        self.assertEqual(
+            cli.parse_sha256sums(f"{upper_sha} *antigravity-update\n", "antigravity-update"),
+            upper_sha.lower(),
+        )
+
+    def test_self_update_github_payload_errors_and_non_utf8_script(self) -> None:
+        target = self.root / "antigravity-update"
+        original = b"#!/usr/bin/env python3\nVERSION = '0.1.0'\n"
+        target.write_bytes(original)
+        api_url = "https://api.github.com/repos/test/repo/releases/latest"
+        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+
+        # _cleanup_stale_self_update_tmps on absent parent is a safe no-op
+        cli._cleanup_stale_self_update_tmps(self.root / "no-parent" / "antigravity-update")
+
+        malformed_releases = (
+            ("non_dict", json.dumps(["not-a-dict"]).encode(), "Unexpected GitHub release payload"),
+            ("missing_tag", json.dumps({"assets": []}).encode(), "missing tag_name"),
+            ("missing_assets", json.dumps({"tag_name": "v0.2.0"}).encode(), "missing assets list"),
+            (
+                "missing_sums_asset",
+                json.dumps(
+                    {
+                        "tag_name": "v0.2.0",
+                        "assets": [{"name": "antigravity-update", "browser_download_url": bin_url}],
+                    }
+                ).encode(),
+                "missing SHA256SUMS asset",
+            ),
+            (
+                "missing_script_asset",
+                json.dumps(
+                    {
+                        "tag_name": "v0.2.0",
+                        "assets": [{"name": "SHA256SUMS", "browser_download_url": sums_url}],
+                    }
+                ).encode(),
+                "missing antigravity-update asset",
+            ),
+        )
+        for label, payload, expected in malformed_releases:
+            with self.subTest(case=label):
+                urlopen, _ = make_router({api_url: (payload, None)})
+                with self.assertRaises(cli.UpdaterError) as ctx:
+                    cli.self_update(
+                        target_script=target,
+                        env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+                        urlopen=urlopen,
+                        out=io.StringIO(),
+                    )
+                self.assertIn(expected, str(ctx.exception))
+
+        # Non-UTF-8 downloaded script with valid SHA-256 fails syntax/decode check cleanly
+        bad_bytes = b"\xff\xfe\x00not-utf8"
+        bad_sha = hashlib.sha256(bad_bytes).hexdigest()
+        release_json = json.dumps(
+            {
+                "tag_name": "v0.2.0",
+                "assets": [
+                    {"name": "SHA256SUMS", "browser_download_url": sums_url},
+                    {"name": "antigravity-update", "browser_download_url": bin_url},
+                ],
+            }
+        ).encode()
+        urlopen_utf8, _ = make_router(
+            {
+                api_url: (release_json, None),
+                sums_url: (f"{bad_sha}  antigravity-update\n".encode(), None),
+                bin_url: (bad_bytes, None),
+            }
+        )
+        with self.assertRaises(cli.UpdaterError) as ctx_utf8:
+            cli.self_update(
+                target_script=target,
+                env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+                urlopen=urlopen_utf8,
+                out=io.StringIO(),
+            )
+        self.assertIn("syntax check", str(ctx_utf8.exception))
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_main_self_update_success_dry_run_and_error(self) -> None:
+        target = self.root / "bin" / "antigravity-update"
+        target.parent.mkdir(parents=True)
+        original = b"#!/usr/bin/env python3\nVERSION = '0.1.0'\n"
+        target.write_bytes(original)
+
+        new_script = b"#!/usr/bin/env python3\nVERSION = '0.2.0'\n"
+        new_sha = hashlib.sha256(new_script).hexdigest()
+        api_url = "https://api.github.com/repos/test/repo/releases/latest"
+        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        release_json = json.dumps(
+            {
+                "tag_name": "v0.2.0",
+                "assets": [
+                    {"name": "SHA256SUMS", "browser_download_url": sums_url},
+                    {"name": "antigravity-update", "browser_download_url": bin_url},
+                ],
+            }
+        ).encode()
+        urlopen, _ = make_router(
+            {
+                api_url: (release_json, None),
+                sums_url: (f"{new_sha}  antigravity-update\n".encode(), None),
+                bin_url: (new_script, None),
+            }
+        )
+
+        # 1. --dry-run does not create lock or modify target_script
+        out_dry = io.StringIO()
+        rc_dry = cli.main(
+            ["self-update", "--dry-run"],
+            paths=self.paths,
+            target_script=target,
+            env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+            urlopen=urlopen,
+            is_tty=False,
+            out=out_dry,
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc_dry, 0)
+        self.assertIn("[dry-run]", out_dry.getvalue())
+        self.assertFalse(self.paths.lock_path.exists())
+        self.assertEqual(target.read_bytes(), original)
+
+        # 2. Real self-update updates target_script with mode 0o755
+        out_real = io.StringIO()
+        rc_real = cli.main(
+            ["self-update"],
+            paths=self.paths,
+            target_script=target,
+            env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+            urlopen=urlopen,
+            is_tty=False,
+            out=out_real,
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc_real, 0)
+        self.assertEqual(target.read_bytes(), new_script)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+
+        # 3. Error from GitHub release returns exit code 1 cleanly
+        urlopen_bad, _ = make_router({api_url: (b"{}", None)})
+        err_out = io.StringIO()
+        rc_err = cli.main(
+            ["self-update"],
+            paths=self.paths,
+            target_script=target,
+            env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+            urlopen=urlopen_bad,
+            is_tty=False,
+            out=io.StringIO(),
+            err=err_out,
+        )
+        self.assertEqual(rc_err, 1)
+        self.assertIn("tag_name", err_out.getvalue())
 
 
 class TestCLIErgonomics(BaseUpdaterTestCase):
@@ -2863,6 +3510,121 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         out_ide = io.StringIO()
         self.assertEqual(cli._prompt_install_mode(lambda _p: "2", out_ide), "ide")
 
+    def test_paths_from_env_explicit_defaults_and_relative_xdg_ignored(self) -> None:
+        # 1. Explicit absolute XDG vars
+        p_explicit = cli.Paths.from_env(
+            {
+                "HOME": "/custom/home",
+                "XDG_DATA_HOME": "/custom/data",
+                "XDG_STATE_HOME": "/custom/state",
+                "XDG_CONFIG_HOME": "/custom/config",
+            }
+        )
+        self.assertEqual(p_explicit.home, Path("/custom/home"))
+        self.assertEqual(p_explicit.xdg_data_home, Path("/custom/data"))
+        self.assertEqual(p_explicit.xdg_state_home, Path("/custom/state"))
+        self.assertEqual(p_explicit.xdg_config_home, Path("/custom/config"))
+
+        # 2. Only HOME set -> standard XDG defaults
+        p_defaults = cli.Paths.from_env({"HOME": "/only/home"})
+        self.assertEqual(p_defaults.xdg_data_home, Path("/only/home/.local/share"))
+        self.assertEqual(p_defaults.xdg_state_home, Path("/only/home/.local/state"))
+        self.assertEqual(p_defaults.xdg_config_home, Path("/only/home/.config"))
+
+        # 3. Empty or relative XDG vars ignored per XDG Base Directory Spec
+        for xdg_env in (
+            {"HOME": "/only/home", "XDG_DATA_HOME": "", "XDG_STATE_HOME": "", "XDG_CONFIG_HOME": ""},
+            {
+                "HOME": "/only/home",
+                "XDG_DATA_HOME": "relative/share",
+                "XDG_STATE_HOME": "./state",
+                "XDG_CONFIG_HOME": "../config",
+            },
+        ):
+            with self.subTest(xdg_env=xdg_env):
+                p = cli.Paths.from_env(xdg_env)
+                self.assertEqual(p.xdg_data_home, Path("/only/home/.local/share"))
+                self.assertEqual(p.xdg_state_home, Path("/only/home/.local/state"))
+                self.assertEqual(p.xdg_config_home, Path("/only/home/.config"))
+
+        # 4. Empty HOME falls back to Path.home()
+        p_fallback_home = cli.Paths.from_env({})
+        self.assertEqual(p_fallback_home.home, Path.home())
+
+    def test_main_interactive_install_and_update_explicit_modes(self) -> None:
+        app_r, _ = hub_routes("2.36.0", "1")
+        ide_r, _ = ide_routes("2.9.0", exec_id=None)
+        urlopen, _ = make_router({**app_r, **ide_r})
+
+        # 1. Interactive install choice "1" -> app, choice "2" -> ide, invalid -> exit 1
+        for choice, expected_key, expected_ver in (("1", "app", "2.36.0"), ("2", "ide", "2.9.0")):
+            with self.subTest(choice=choice):
+                rc = cli.main(
+                    ["install", "--no-timer"],
+                    paths=self.paths,
+                    machine="x86_64",
+                    urlopen=urlopen,
+                    disk_usage=self.ok_disk,
+                    env={},
+                    is_tty=True,
+                    input_fn=lambda _p, _c=choice: _c,
+                    out=io.StringIO(),
+                    err=io.StringIO(),
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(cli.get_installed_version(expected_key, self.paths)[0], expected_ver)
+
+        err_bad = io.StringIO()
+        rc_bad = cli.main(
+            ["install"],
+            paths=self.paths,
+            env={},
+            is_tty=True,
+            input_fn=lambda _p: "9",
+            out=io.StringIO(),
+            err=err_bad,
+        )
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("Invalid selection", err_bad.getvalue())
+
+        # 2. update --mode app|ide|agent updates ONLY the targeted installed variant
+        seed_installed_variant(self.paths, "app", "2.35.0", with_binary=True)
+        seed_installed_variant(self.paths, "ide", "2.8.0", with_binary=True)
+        for mode_arg, updated_key, expected_ver, untouched_key, untouched_ver in (
+            ("app", "app", "2.36.0", "ide", "2.8.0"),
+            ("ide", "ide", "2.9.0", "app", "2.36.0"),
+        ):
+            with self.subTest(update_mode=mode_arg):
+                rc_u = cli.main(
+                    ["update", "--mode", mode_arg],
+                    paths=self.paths,
+                    machine="x86_64",
+                    urlopen=urlopen,
+                    disk_usage=self.ok_disk,
+                    env={},
+                    is_tty=False,
+                    out=io.StringIO(),
+                    err=io.StringIO(),
+                )
+                self.assertEqual(rc_u, 0)
+                self.assertEqual(cli.get_installed_version(updated_key, self.paths)[0], expected_ver)
+                self.assertEqual(cli.get_installed_version(untouched_key, self.paths)[0], untouched_ver)
+
+        seed_installed_variant(self.paths, "app", "2.35.0", with_binary=True)
+        rc_agent = cli.main(
+            ["update", "--mode", "agent"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc_agent, 0)
+        self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
+
 
 class TestFreshParserConstruction(BaseUpdaterTestCase):
     use_cached_parser = False
@@ -2873,9 +3635,8 @@ class TestFreshParserConstruction(BaseUpdaterTestCase):
         self.assertIsNot(fresh, cli.build_parser())
 
         ver_buf = io.StringIO()
-        with contextlib.redirect_stdout(ver_buf):
-            with self.assertRaises(SystemExit) as ver_exit:
-                fresh.parse_args(["--version"])
+        with contextlib.redirect_stdout(ver_buf), self.assertRaises(SystemExit) as ver_exit:
+            fresh.parse_args(["--version"])
         self.assertEqual(ver_exit.exception.code, 0)
         self.assertIn(f"antigravity-update {cli.VERSION}", ver_buf.getvalue())
 

@@ -875,6 +875,32 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
         self.assertIn("sudo rm -rf --", out.getvalue())
         self.assertIn("[dry-run]", out.getvalue())
 
+    def test_migration_missing_sudo_warns_without_failing(self) -> None:
+        self._seed_legacy_opt("app")
+        routes, _ = hub_routes("2.36.0", "42")
+        urlopen, _ = make_router(routes)
+
+        def missing_sudo(cmd, **_kw):
+            if cmd[0] == "rpm":
+                return fake_completed(cmd, 1)
+            raise FileNotFoundError("sudo")
+
+        out = io.StringIO()
+        rc = cli.install_or_update_variant(
+            "app",
+            self.paths,
+            assume_yes=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=True,
+            run_cmd=missing_sudo,
+            out=out,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("'sudo' not found in PATH", out.getvalue())
+
 
 class TestRPMAndOSDetection(BaseMigrationTestCase):
     def test_traditional_fedora_vs_atomic_and_absent_rpm(self) -> None:
@@ -1043,6 +1069,17 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
         self.assertEqual(rc_partial, 1)
         self.assertEqual(self.mock_refresh_desktop_caches.call_count, 1)
         self.assertEqual(rpm_calls, [["rpm", "-q", "--qf", "%{NAME}\n", "--", "antigravity2"]])
+
+    def test_detect_installed_rpm_direct_and_empty_inputs(self) -> None:
+        detected = cli.detect_installed_rpm(
+            "app",
+            self.paths,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 0, stdout="antigravity2\n"),
+        )
+        self.assertEqual(detected, ("antigravity2", "sudo dnf remove antigravity2"))
+        self.assertEqual(cli._query_installed_rpms([], self.paths), {})
+        self.assertEqual(cli.detect_installed_rpms([], self.paths), {})
+        self.assertEqual(cli.build_sudo_cleanup_commands([], self.paths), [])
 
 
 class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
@@ -1272,6 +1309,72 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(self.paths.lock_path.exists())
         self.assertFalse(self.paths.state_dir.exists())
+
+    def test_legacy_pixmap_desktop_icon_edge_cases_and_batched_cache_dirty(self) -> None:
+        # 1. _update_legacy_desktop_icon returns False when missing, on OSError, and when already updated
+        self.assertFalse(cli._update_legacy_desktop_icon("ide", self.paths))
+        self.paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        ide_desktop = self.paths.desktop_path("ide")
+        ide_desktop.write_text("[Desktop Entry]\nIcon=antigravity-ide\n", encoding="utf-8")
+        self.assertFalse(cli._update_legacy_desktop_icon("ide", self.paths))
+        with mock.patch.object(Path, "read_text", side_effect=OSError("unreadable")):
+            self.assertFalse(cli._update_legacy_desktop_icon("ide", self.paths))
+
+        # 2. _migrate_legacy_user_pixmap no-op when target icon exists and shared pixmap needed by other variant
+        legacy_ide = self.paths.legacy_user_dirs("ide")[0]
+        legacy_ide.mkdir(parents=True)
+        self.paths.pixmaps_dir.mkdir(parents=True, exist_ok=True)
+        shared_pixmap = self.paths.pixmaps_dir / "antigravity.png"
+        shared_pixmap.write_bytes(FAKE_PNG)
+        cli.atomic_write_bytes(self.paths.icon_path("app"), FAKE_PNG, mode=0o644)
+        self.assertEqual(
+            cli._migrate_legacy_user_pixmap("app", self.paths, out=io.StringIO()),
+            (False, False),
+        )
+
+        # 3. _migrate_legacy_user_pixmap returns (False, False) when source read fails and nothing to unlink
+        self.paths.icon_path("app").unlink()
+        with mock.patch.object(Path, "read_bytes", side_effect=OSError("io fail")):
+            self.assertEqual(
+                cli._migrate_legacy_user_pixmap("app", self.paths, out=io.StringIO()),
+                (False, False),
+            )
+        cli._remove_path(legacy_ide)
+
+        # 4. _has_installed_variant returns True for a dangling current symlink without version.txt
+        self.paths.current_link("ide").parent.mkdir(parents=True, exist_ok=True)
+        os.symlink("versions/2.8.0", self.paths.current_link("ide"))
+        self.assertTrue(cli._has_installed_variant("ide", self.paths))
+        self.paths.current_link("ide").unlink()
+
+        # 5. Batched update --mode all marks cache_dirty for both up-to-date and upgraded pixmap migration
+        legacy_app = self.paths.legacy_user_dirs("app")[0]
+        legacy_app.mkdir(parents=True)
+        (legacy_app / "version.txt").write_text("2.36.0\n", encoding="utf-8")
+        self._seed_variant("ide", "2.8.0")
+        self.paths.pixmaps_dir.mkdir(parents=True, exist_ok=True)
+        (self.paths.pixmaps_dir / "antigravity.png").write_bytes(FAKE_PNG)
+        (self.paths.pixmaps_dir / "antigravity-ide.png").write_bytes(FAKE_PNG)
+
+        app_r, _ = hub_routes("2.36.0", "1", include_download=False)
+        ide_r, _ = ide_routes("2.9.0", exec_id=None)
+        urlopen, _ = make_router({**app_r, **ide_r})
+        assert self.mock_refresh_desktop_caches is not None
+        self.mock_refresh_desktop_caches.reset_mock()
+        rc_batch = cli.main(
+            ["update", "--mode", "all"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc_batch, 0)
+        self.assertEqual(self.mock_refresh_desktop_caches.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ if __package__:
         UNINSTALL_SH,
         ShimTestCase,
         render_cli_help,
+        write_python_stub_cli,
         write_release_dir,
         write_stub_cli,
     )
@@ -24,6 +25,7 @@ else:
         UNINSTALL_SH,
         ShimTestCase,
         render_cli_help,
+        write_python_stub_cli,
         write_release_dir,
         write_stub_cli,
     )
@@ -410,6 +412,81 @@ class TestInstallShim(ShimTestCase):
         self.assertEqual([p.name for p in target_bin_dir.iterdir()], ["antigravity-update"])
         self.assertEqual(list(target_cli_dir.iterdir()), [])
 
+    def test_url_arg_not_misinterpreted_and_force_forwarded(self) -> None:
+        clone_dir = self.make_clone_dir(INSTALL_SH, "arg-parse", dirname="clone-arg-parse")
+        cases = (
+            (["--mode", "app", "--url", "-h", "--force"], "url-help-and-force"),
+            (["--mode", "app", "--url", "--dry-run"], "url-dry-run"),
+            (["--mode", "app", "--", "--help"], "after-double-dash"),
+        )
+        for args, label in cases:
+            with self.subTest(case=label, args=args):
+                if self.record.exists():
+                    self.record.unlink()
+                installed = self.home / ".local" / "bin" / "antigravity-update"
+                if installed.exists():
+                    installed.unlink()
+                res = self.run_shim(clone_dir / "install.sh", args)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(installed.is_file(), f"install.sh must install CLI for {args!r}")
+                recorded = self.read_stub_record()
+                self.assertEqual(recorded["tag"], "arg-parse")
+                self.assertEqual(recorded["argv"], ["install", *args])
+
+    def test_missing_curl_or_sha256sum_fails_clearly(self) -> None:
+        for tool in ("curl", "sha256sum"):
+            with self.subTest(missing=tool):
+                filtered_bin = self.make_path_without(tool, dirname=f"no-{tool}")
+                res = self.run_shim(
+                    INSTALL_SH,
+                    ["--mode", "app"],
+                    {
+                        "PATH": str(filtered_bin),
+                        "ANTIGRAVITY_RELEASE_BASE_URL": HTTPS_RELEASE_BASE,
+                    },
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(tool, res.stderr)
+                self.assertFalse(self.record.exists())
+
+    def test_non_executable_dry_run_and_same_inode_target_skip_copy(self) -> None:
+        # 1. Non-executable sibling CLI under --dry-run falls back to python3
+        clone_nonexec = self.root / "clone-nonexec"
+        clone_nonexec.mkdir()
+        (clone_nonexec / "install.sh").write_text(
+            INSTALL_SH.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        write_python_stub_cli(clone_nonexec / "antigravity-update", "nonexec-dry", mode=0o644)
+
+        res_dry = self.run_shim(clone_nonexec / "install.sh", ["--dry-run", "--mode", "app"])
+        self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+        self.assertFalse((self.home / ".local" / "bin" / "antigravity-update").exists())
+        recorded_dry = self.read_stub_record()
+        self.assertEqual(recorded_dry["tag"], "nonexec-dry")
+        self.assertEqual(recorded_dry["argv"], ["install", "--dry-run", "--mode", "app"])
+
+        # 2. SOURCE_CLI -ef TARGET_CLI skips staging/copy and preserves inode
+        self.record.unlink()
+        local_bin = self.home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        target_cli = local_bin / "antigravity-update"
+        write_stub_cli(target_cli, "same-inode")
+        orig_ino = target_cli.stat().st_ino
+
+        same_dir = self.root / "same-inode-dir"
+        same_dir.mkdir()
+        (same_dir / "install.sh").write_text(
+            INSTALL_SH.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (same_dir / "antigravity-update").symlink_to(target_cli)
+
+        res_same = self.run_shim(same_dir / "install.sh", ["--mode", "app", "--force"])
+        self.assertEqual(res_same.returncode, 0, res_same.stderr)
+        self.assertEqual(target_cli.stat().st_ino, orig_ino)
+        recorded_same = self.read_stub_record()
+        self.assertEqual(recorded_same["tag"], "same-inode")
+        self.assertEqual(recorded_same["argv"], ["install", "--mode", "app", "--force"])
+
 
 class TestUninstallShim(ShimTestCase):
     def test_installed_local_bin_takes_precedence_and_forwards_flags(self) -> None:
@@ -658,6 +735,96 @@ class TestUninstallShim(ShimTestCase):
                 self.assertEqual(len(self.read_curl_calls()), 1)
                 self.assertFalse(self.record.exists())
                 self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_custom_release_repo_resolves_and_downloads(self) -> None:
+        release_dir = self.root / "release-custom-repo"
+        write_release_dir(release_dir, tag="custom-repo-uninstall")
+        self.install_mock_curl(
+            release_dir,
+            latest_url="https://github.com/owner/custom-repo/releases/tag/v3.4.5",
+        )
+
+        res = self.run_shim(
+            self.copy_standalone_shim(UNINSTALL_SH),
+            ["--app", "-y"],
+            {"ANTIGRAVITY_RELEASE_REPO": "owner/custom-repo"},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = self.read_curl_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0]["urls"],
+            ["https://github.com/owner/custom-repo/releases/latest"],
+        )
+        self.assertEqual(
+            calls[1]["urls"],
+            [
+                "https://github.com/owner/custom-repo/releases/download/v3.4.5/antigravity-update",
+                "https://github.com/owner/custom-repo/releases/download/v3.4.5/SHA256SUMS",
+            ],
+        )
+        recorded = self.read_stub_record()
+        self.assertEqual(recorded["tag"], "custom-repo-uninstall")
+        self.assertEqual(recorded["argv"], ["uninstall", "--app", "-y"])
+
+    def test_falls_back_to_cli_on_path_via_command_v(self) -> None:
+        extra_bin = self.root / "extra-bin"
+        extra_bin.mkdir()
+        write_stub_cli(extra_bin / "antigravity-update", "from-path")
+        self.install_mock_curl(None)
+
+        res = self.run_shim(
+            self.copy_standalone_shim(UNINSTALL_SH),
+            ["--ide", "--dry-run"],
+            {"PATH": f"{extra_bin}:{self.sysbin}"},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.read_curl_calls(), [])
+        recorded = self.read_stub_record()
+        self.assertEqual(recorded["tag"], "from-path")
+        self.assertEqual(recorded["argv"], ["uninstall", "--ide", "--dry-run"])
+
+    def test_missing_required_tools_and_missing_sha256_entry_fail(self) -> None:
+        standalone = self.copy_standalone_shim(UNINSTALL_SH)
+
+        for tool in ("python3", "curl", "sha256sum"):
+            with self.subTest(missing=tool):
+                filtered_bin = self.make_path_without(tool, dirname=f"uninst-no-{tool}")
+                res = self.run_shim(
+                    standalone,
+                    ["--app"],
+                    {
+                        "PATH": str(filtered_bin),
+                        "ANTIGRAVITY_RELEASE_BASE_URL": HTTPS_RELEASE_BASE,
+                    },
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(tool, res.stderr)
+                self.assertFalse(self.record.exists())
+
+        release_dir = self.root / "uninst-missing-entry"
+        write_release_dir(release_dir, tag="missing", omit_entry=True)
+        self.install_mock_curl(release_dir)
+        res_missing = self.run_shim(
+            standalone,
+            ["--app"],
+            {"ANTIGRAVITY_RELEASE_BASE_URL": HTTPS_RELEASE_BASE},
+        )
+        self.assertNotEqual(res_missing.returncode, 0)
+        self.assertIn("SHA256SUMS", res_missing.stderr)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_non_executable_cli_falls_back_to_python3(self) -> None:
+        local_bin = self.home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        write_python_stub_cli(local_bin / "antigravity-update", "nonexec-uninstall", mode=0o644)
+
+        res = self.run_shim(self.copy_standalone_shim(UNINSTALL_SH), ["--both", "--dry-run"])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        recorded = self.read_stub_record()
+        self.assertEqual(recorded["tag"], "nonexec-uninstall")
+        self.assertEqual(recorded["argv"], ["uninstall", "--both", "--dry-run"])
 
 
 class TestReadme(unittest.TestCase):

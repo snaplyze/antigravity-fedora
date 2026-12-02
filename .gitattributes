@@ -5,4 +5,4 @@
 
 *.py text diff=python
 *.sh text eol=lf
-antigravity-update text eol=lf
+antigravity-update text eol=lf diff=python

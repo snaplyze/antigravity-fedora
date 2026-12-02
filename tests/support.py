@@ -432,6 +432,18 @@ def write_stub_cli(path: Path, tag: str) -> None:
     path.chmod(0o755)
 
 
+def write_python_stub_cli(path: Path, tag: str, *, mode: int = 0o755) -> None:
+    """Write a minimal Python stub CLI (for testing non-executable python3 fallback)."""
+    script = (
+        "import json, os, sys\n"
+        f"payload = {{'tag': {tag!r}, 'argv': sys.argv[1:], 'executable': os.path.abspath(__file__)}}\n"
+        "with open(os.environ['STUB_RECORD_PATH'], 'w', encoding='utf-8') as fh:\n"
+        "    json.dump(payload, fh)\n"
+    )
+    path.write_text(script, encoding="utf-8", newline="\n")
+    path.chmod(mode)
+
+
 def write_release_dir(
     release_dir: Path,
     tag: str = "remote",
@@ -555,6 +567,18 @@ class ShimTestCase(unittest.TestCase):
         shutil.copy2(script, clone_dir / script.name)
         write_stub_cli(clone_dir / "antigravity-update", stub_tag)
         return clone_dir
+
+    def make_path_without(self, *omitted: str, dirname: str = "filtered-bin") -> Path:
+        """Create a PATH directory with all system shim commands except `omitted`."""
+        excluded = set(omitted)
+        bin_dir = self.root / dirname
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir)
+        bin_dir.mkdir()
+        for cmd, resolved in _resolved_shim_commands():
+            if cmd not in excluded:
+                (bin_dir / cmd).symlink_to(resolved)
+        return bin_dir
 
     def read_stub_record(self) -> dict[str, Any]:
         return json.loads(self.record.read_text(encoding="utf-8"))
