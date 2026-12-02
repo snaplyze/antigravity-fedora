@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import dataclasses
 import email.message
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import os
 import signal
+import ssl
 import stat
 import threading
 import unittest
@@ -23,6 +26,7 @@ if __package__:
         FAKE_PNG,
         BaseUpdaterTestCase,
         DiskUsage,
+        FakeResponse,
         build_asar,
         build_hub_tarball,
         build_ide_tarball,
@@ -34,6 +38,7 @@ else:
         FAKE_PNG,
         BaseUpdaterTestCase,
         DiskUsage,
+        FakeResponse,
         build_asar,
         build_hub_tarball,
         build_ide_tarball,
@@ -163,6 +168,264 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
             )
         self.assertEqual(rc_force, 0)
         self.assertIn(dl_url, seen)
+
+    def test_release_info_fields_and_version_key_removeprefix(self) -> None:
+        self.assertEqual(
+            tuple(f.name for f in dataclasses.fields(cli.ReleaseInfo)),
+            ("version", "url", "sha256"),
+        )
+        self.assertEqual(cli.version_key("v2.9.0"), (2, 9, 0))
+        self.assertEqual(cli.version_key("2.10.0"), (2, 10, 0))
+        self.assertGreater(cli.version_key("2.10.0"), cli.version_key("2.9.0"))
+        with self.assertRaises(cli.UpdaterError):
+            cli.version_key("vv2.9.0")
+
+        # self_update also rejects double-v tag names
+        target = self.root / "antigravity-update"
+        target.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        api_url = "https://api.github.com/repos/test/repo/releases/latest"
+        bad_tag_json = json.dumps({"tag_name": "vv0.2.0", "assets": []}).encode()
+        urlopen, _ = make_router({api_url: (bad_tag_json, None)})
+        with self.assertRaises(cli.UpdaterError):
+            cli.self_update(
+                target_script=target,
+                env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+                urlopen=urlopen,
+                out=io.StringIO(),
+            )
+
+    def test_hub_tie_breaks_same_version_by_numeric_execution_id(self) -> None:
+        list_body = json.dumps(
+            [
+                {"version": "2.36.0", "execution_id": "100"},
+                {"version": "2.36.0", "execution_id": "200"},
+                {"version": "2.36.0", "execution_id": "99"},
+            ]
+        ).encode()
+        urlopen, _ = make_router({cli.HUB_RELEASES_URL: (list_body, None)})
+        rel = cli.resolve_upstream("app", machine="x86_64", urlopen=urlopen)
+        self.assertEqual(rel.version, "2.36.0")
+        self.assertIn("/2.36.0-200/", rel.url)
+
+        # Numeric tie-break: 100 > 99 (lexicographic string order would pick "99")
+        list_body_2 = json.dumps(
+            [
+                {"version": "2.36.0", "execution_id": "99"},
+                {"version": "2.36.0", "execution_id": "100"},
+            ]
+        ).encode()
+        urlopen2, _ = make_router({cli.HUB_RELEASES_URL: (list_body_2, None)})
+        rel2 = cli.resolve_upstream("app", machine="x86_64", urlopen=urlopen2)
+        self.assertIn("/2.36.0-100/", rel2.url)
+
+    def test_ide_allows_missing_exec_id_ignores_product_version_and_validates_url_path(self) -> None:
+        sha = "b" * 64
+        api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+
+        # 1. Missing execution_id + VS Code productVersion="1.107.0" succeeds when URL path matches
+        ide_rel_no_exec = json.dumps({"version": "2.9.0"}).encode()
+        ide_api_ok = json.dumps(
+            {
+                "productVersion": "1.107.0",
+                "sha256hash": sha,
+                "url": (
+                    "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/"
+                    "2.9.0-4671306730438656/linux-x64/Antigravity IDE.tar.gz"
+                ),
+            }
+        ).encode()
+        urlopen_ok, seen_ok = make_router(
+            {
+                cli.IDE_RELEASES_URL: (ide_rel_no_exec, None),
+                api_url: (ide_api_ok, None),
+            }
+        )
+        rel = cli.resolve_upstream("ide", machine="x86_64", urlopen=urlopen_ok)
+        self.assertEqual(rel.version, "2.9.0")
+        self.assertEqual(rel.sha256, sha)
+        self.assertIn("/2.9.0-4671306730438656/", rel.url)
+        self.assertEqual(seen_ok, [cli.IDE_RELEASES_URL, api_url])
+
+        # 2. Non-numeric execution_id is also allowed for IDE
+        ide_rel_non_num = json.dumps({"version": "2.9.0", "execution_id": "release-abc"}).encode()
+        urlopen_nn, _ = make_router(
+            {
+                cli.IDE_RELEASES_URL: (ide_rel_non_num, None),
+                api_url: (ide_api_ok, None),
+            }
+        )
+        self.assertEqual(cli.resolve_upstream("ide", machine="x86_64", urlopen=urlopen_nn).version, "2.9.0")
+
+        # 3. Mismatch between IDE_RELEASES_URL (2.10.0) and download URL path (2.9.0-...) raises UpdaterError
+        ide_rel_210 = json.dumps({"version": "2.10.0"}).encode()
+        urlopen_mismatch, _ = make_router(
+            {
+                cli.IDE_RELEASES_URL: (ide_rel_210, None),
+                api_url: (ide_api_ok, None),
+            }
+        )
+        with self.assertRaises(cli.UpdaterError) as ctx:
+            cli.resolve_upstream("ide", machine="x86_64", urlopen=urlopen_mismatch)
+        self.assertIn("mismatch", str(ctx.exception).lower())
+
+        # 4. Custom/mock URL with no semantic version in path (even with IPv4 host) does not fail
+        ide_api_no_ver = json.dumps(
+            {
+                "productVersion": "1.107.0",
+                "sha256hash": sha,
+                "url": "https://10.0.0.1/Antigravity IDE.tar.gz",
+            }
+        ).encode()
+        urlopen_nv, _ = make_router(
+            {
+                cli.IDE_RELEASES_URL: (ide_rel_210, None),
+                api_url: (ide_api_no_ver, None),
+            }
+        )
+        rel_nv = cli.resolve_upstream("ide", machine="x86_64", urlopen=urlopen_nv)
+        self.assertEqual(rel_nv.version, "2.10.0")
+        self.assertEqual(rel_nv.url, "https://10.0.0.1/Antigravity%20IDE.tar.gz")
+
+        # 5. include_download=False skips IDE_UPDATE_API_TMPL completely
+        urlopen_meta, seen_meta = make_router({cli.IDE_RELEASES_URL: (ide_rel_no_exec, None)})
+        rel_meta = cli.resolve_upstream(
+            "ide", machine="x86_64", urlopen=urlopen_meta, include_download=False
+        )
+        self.assertEqual(rel_meta, cli.ReleaseInfo(version="2.9.0", url="", sha256=None))
+        self.assertEqual(seen_meta, [cli.IDE_RELEASES_URL])
+
+    def test_resolve_custom_url_ignores_ipv4_host_and_parses_path_version(self) -> None:
+        rel_ip = cli.resolve_custom_url("app", "https://10.0.0.1/Antigravity.tar.gz")
+        self.assertEqual(rel_ip.version, "custom")
+        self.assertEqual(rel_ip.url, "https://10.0.0.1/Antigravity.tar.gz")
+
+        rel_path = cli.resolve_custom_url(
+            "app", "https://10.0.0.1/builds/2.36.0/Antigravity.tar.gz"
+        )
+        self.assertEqual(rel_path.version, "2.36.0")
+
+        rel_query = cli.resolve_custom_url(
+            "ide", "https://example.com/Antigravity IDE.tar.gz?version=1.2.3"
+        )
+        self.assertEqual(rel_query.version, "custom")
+        self.assertEqual(rel_query.url, "https://example.com/Antigravity%20IDE.tar.gz?version=1.2.3")
+
+    def test_is_update_available_prevents_downgrade_custom_overwrite_and_skips_lazy_ide_api(
+        self,
+    ) -> None:
+        self.assertTrue(cli.is_update_available(None, "2.9.0"))
+        self.assertTrue(cli.is_update_available("2.8.0", "2.9.0"))
+        self.assertTrue(cli.is_update_available("2.9.0", "2.10.0"))
+        self.assertFalse(cli.is_update_available("2.9.0", "2.9.0"))
+        self.assertFalse(cli.is_update_available("2.10.0", "2.9.0"))
+        self.assertFalse(cli.is_update_available("custom", "2.9.0"))
+        self.assertFalse(cli.is_update_available("dev-snapshot", "2.9.0"))
+
+        # Seed IDE at 2.10.0 while upstream reports 2.9.0 -> no silent downgrade and no IDE API call
+        ver_dir = self.paths.versions_dir("ide") / "2.10.0"
+        ver_dir.mkdir(parents=True)
+        (ver_dir / "version.txt").write_text("2.10.0\n", encoding="utf-8")
+        cli.atomic_symlink(Path("versions") / "2.10.0", self.paths.current_link("ide"))
+
+        tarball = build_ide_tarball()
+        sha = hashlib.sha256(tarball).hexdigest()
+        dl_url = "https://storage.googleapis.com/antigravity-public/ide/2.9.0/linux-x64/Antigravity%20IDE.tar.gz"
+        api_url = cli.IDE_UPDATE_API_TMPL.format(api_arch="linux-x64")
+        ide_rel = json.dumps({"version": "2.9.0"}).encode()
+        ide_api = json.dumps({"sha256hash": sha, "url": dl_url}).encode()
+        urlopen, seen = make_router(
+            {
+                cli.IDE_RELEASES_URL: (ide_rel, None),
+                api_url: (ide_api, None),
+                dl_url: (tarball, {"Content-Length": str(len(tarball))}),
+            }
+        )
+
+        out_newer = io.StringIO()
+        rc, completed = cli._install_or_update_variant(
+            "ide",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=out_newer,
+        )
+        self.assertEqual((rc, completed), (0, False))
+        self.assertIn("--force", out_newer.getvalue())
+        self.assertEqual(seen, [cli.IDE_RELEASES_URL])
+        self.assertEqual(cli.get_installed_version("ide", self.paths)[0], "2.10.0")
+
+        # --force allows explicit downgrade and calls IDE_UPDATE_API_TMPL
+        seen.clear()
+        with mock.patch.object(cli, "_refresh_desktop_caches"):
+            rc_force, completed_force = cli._install_or_update_variant(
+                "ide",
+                self.paths,
+                force=True,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
+            )
+        self.assertEqual((rc_force, completed_force), (0, True))
+        self.assertEqual(seen, [cli.IDE_RELEASES_URL, api_url, dl_url])
+        self.assertEqual(cli.get_installed_version("ide", self.paths)[0], "2.9.0")
+
+        # Up-to-date IDE (2.9.0 == 2.9.0) skips IDE_UPDATE_API_TMPL
+        seen.clear()
+        rc_same, completed_same = cli._install_or_update_variant(
+            "ide",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+        )
+        self.assertEqual((rc_same, completed_same), (0, True))
+        self.assertEqual(seen, [cli.IDE_RELEASES_URL])
+
+        # Custom build is never overwritten without --force
+        (self.paths.versions_dir("ide") / "2.9.0" / "version.txt").write_text("custom\n", encoding="utf-8")
+        seen.clear()
+        out_custom = io.StringIO()
+        rc_custom, completed_custom = cli._install_or_update_variant(
+            "ide",
+            self.paths,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=out_custom,
+        )
+        self.assertEqual((rc_custom, completed_custom), (0, False))
+        self.assertIn("--force", out_custom.getvalue())
+        self.assertEqual(seen, [cli.IDE_RELEASES_URL])
+
+        # --dry-run on a planned IDE update STILL validates IDE_UPDATE_API_TMPL
+        (self.paths.versions_dir("ide") / "2.9.0" / "version.txt").write_text("2.8.0\n", encoding="utf-8")
+        seen.clear()
+        out_dry = io.StringIO()
+        rc_dry, completed_dry = cli._install_or_update_variant(
+            "ide",
+            self.paths,
+            dry_run=True,
+            machine="x86_64",
+            urlopen=urlopen,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=out_dry,
+        )
+        self.assertEqual((rc_dry, completed_dry), (0, True))
+        self.assertEqual(seen, [cli.IDE_RELEASES_URL, api_url])
+        self.assertIn(dl_url, out_dry.getvalue())
 
 
 class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
@@ -472,6 +735,248 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             cli._open_url("https://example.com/missing", urlopen=failing_urlopen)
         self.assertIn("HTTP 404", str(ctx.exception))
         self.assertTrue(fp.closed)
+
+    def test_bounded_http_reads_and_download_overflow_abort_immediately(self) -> None:
+        class CountingStreamResponse:
+            def __init__(
+                self,
+                chunks: list[bytes],
+                headers: dict[str, str] | None = None,
+            ) -> None:
+                self._chunks = list(chunks)
+                self.headers = {} if headers is None else dict(headers)
+                self.reads = 0
+
+            def read(self, _size: int = -1) -> bytes:
+                self.reads += 1
+                if not self._chunks:
+                    return b""
+                return self._chunks.pop(0)
+
+            def __enter__(self) -> CountingStreamResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        # 1. http_get_json rejects oversized body via Content-Length and via chunked stream
+        oversized_cl_resp = CountingStreamResponse(
+            [b"{}"], headers={"Content-Length": str(cli.MAX_JSON_BYTES + 1)}
+        )
+        with self.assertRaises(cli.UpdaterError) as ctx_cl:
+            cli.http_get_json(
+                "https://example.com/releases",
+                urlopen=lambda *_a, **_kw: oversized_cl_resp,
+            )
+        self.assertIn("maximum allowed size", str(ctx_cl.exception))
+        self.assertEqual(oversized_cl_resp.reads, 0)
+
+        stream_resp = CountingStreamResponse([b"x" * 64, b"y" * 64, b"z" * 64, b"w" * 64])
+        with self.assertRaises(cli.UpdaterError) as ctx_stream:
+            cli.http_get_json(
+                "https://example.com/releases",
+                urlopen=lambda *_a, **_kw: stream_resp,
+                max_bytes=100,
+            )
+        self.assertIn("maximum allowed size", str(ctx_stream.exception))
+        self.assertEqual(stream_resp.reads, 2)  # aborted immediately on chunk 2 without draining chunks 3-4
+
+        # 2. self_update rejects SHA256SUMS exceeding MAX_SUMS_BYTES and script exceeding MAX_SELF_UPDATE_BYTES
+        target = self.root / "antigravity-update"
+        target.write_text("#!/usr/bin/env python3\nVERSION = '0.1.0'\n", encoding="utf-8")
+        api_url = "https://api.github.com/repos/test/repo/releases/latest"
+        sums_url = "https://github.com/test/repo/releases/download/v0.2.0/SHA256SUMS"
+        bin_url = "https://github.com/test/repo/releases/download/v0.2.0/antigravity-update"
+        release_json = json.dumps(
+            {
+                "tag_name": "v0.2.0",
+                "assets": [
+                    {"name": "SHA256SUMS", "browser_download_url": sums_url},
+                    {"name": "antigravity-update", "browser_download_url": bin_url},
+                ],
+            }
+        ).encode()
+
+        urlopen_big_sums, _ = make_router(
+            {
+                api_url: (release_json, None),
+                sums_url: (b"a" * (cli.MAX_SUMS_BYTES + 1), None),
+            }
+        )
+        with self.assertRaises(cli.UpdaterError) as ctx_sums:
+            cli.self_update(
+                target_script=target,
+                env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+                urlopen=urlopen_big_sums,
+                out=io.StringIO(),
+            )
+        self.assertIn("maximum allowed size", str(ctx_sums.exception))
+
+        big_script_resp = CountingStreamResponse([b"a" * (64 * 1024)] * 50)
+
+        def urlopen_big_script(req: object, **_kw: object) -> object:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url == api_url:
+                return FakeResponse(release_json)
+            if url == sums_url:
+                return FakeResponse(f"{'a' * 64}  antigravity-update\n".encode())
+            if url == bin_url:
+                return big_script_resp
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with self.assertRaises(cli.UpdaterError) as ctx_script:
+            cli.self_update(
+                target_script=target,
+                env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
+                urlopen=urlopen_big_script,
+                out=io.StringIO(),
+            )
+        self.assertIn("maximum allowed size", str(ctx_script.exception))
+        self.assertLess(big_script_resp.reads, 50)
+
+        # 3. download_and_verify rejects declared Content-Length > max_bytes before writing
+        dest = self.root / "download.bin"
+        too_big_cl = CountingStreamResponse([b"abc"], headers={"Content-Length": "500"})
+        with self.assertRaises(cli.UpdaterError):
+            cli.download_and_verify(
+                "https://example.com/pkg.tar.gz",
+                dest,
+                max_bytes=100,
+                urlopen=lambda *_a, **_kw: too_big_cl,
+            )
+        self.assertEqual(too_big_cl.reads, 0)
+        self.assertFalse(dest.exists())
+
+        # 4. download_and_verify aborts IMMEDIATELY when stream exceeds declared Content-Length
+        overflow_resp = CountingStreamResponse(
+            [b"a" * 50, b"b" * 50, b"c" * 50, b"d" * 50, b"e" * 50],
+            headers={"Content-Length": "100"},
+        )
+        with self.assertRaises(cli.UpdaterError) as ctx_ovf:
+            cli.download_and_verify(
+                "https://example.com/pkg.tar.gz",
+                dest,
+                max_bytes=1000,
+                urlopen=lambda *_a, **_kw: overflow_resp,
+            )
+        self.assertIn("Content-Length", str(ctx_ovf.exception))
+        self.assertEqual(overflow_resp.reads, 3)  # stopped immediately on chunk 3 without reading chunks 4-5
+
+        # 5. download_and_verify without Content-Length aborts immediately over max_bytes
+        unbounded_resp = CountingStreamResponse([b"a" * 60, b"b" * 60, b"c" * 60, b"d" * 60])
+        with self.assertRaises(cli.UpdaterError) as ctx_max:
+            cli.download_and_verify(
+                "https://example.com/pkg.tar.gz",
+                dest,
+                require_content_length=False,
+                max_bytes=100,
+                urlopen=lambda *_a, **_kw: unbounded_resp,
+            )
+        self.assertIn("maximum allowed size", str(ctx_max.exception))
+        self.assertEqual(unbounded_resp.reads, 2)
+
+    def test_http_io_errors_regex_bounds_and_save_state_error_wrapping(self) -> None:
+        # 1. _open_url wraps HTTPException and ConnectionResetError
+        for exc in (http.client.BadStatusLine("bad"), ConnectionResetError("reset")):
+            with self.subTest(open_exc=type(exc).__name__):
+                with self.assertRaises(cli.UpdaterError):
+                    cli._open_url(
+                        "https://example.com/test",
+                        urlopen=lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e),
+                    )
+
+        # 2. _read_bounded and download_and_verify wrap IncompleteRead & ConnectionResetError
+        class FailingReadResponse:
+            def __init__(self, err: Exception, headers: dict[str, str] | None = None) -> None:
+                self._err = err
+                self.headers = {} if headers is None else dict(headers)
+
+            def read(self, _size: int = -1) -> bytes:
+                raise self._err
+
+            def __enter__(self) -> FailingReadResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        for exc in (
+            http.client.IncompleteRead(b"partial", 10),
+            ConnectionResetError("peer reset"),
+        ):
+            with self.subTest(read_exc=type(exc).__name__):
+                with self.assertRaises(cli.UpdaterError):
+                    cli.http_get_json(
+                        "https://example.com/releases",
+                        urlopen=lambda *_a, _e=exc, **_kw: FailingReadResponse(_e),
+                    )
+                with self.assertRaises(cli.UpdaterError):
+                    cli.download_and_verify(
+                        "https://example.com/pkg.tar.gz",
+                        self.root / "fail.bin",
+                        urlopen=lambda *_a, _e=exc, **_kw: FailingReadResponse(
+                            _e, headers={"Content-Length": "100"}
+                        ),
+                    )
+
+        # 3. Unicode digits, 4500-digit versions, and >32-digit execution_id fail cleanly with UpdaterError
+        for bad_ver in ("٢.٣.٤", f"{'9' * 4500}.0.0", "1234567890.0.0"):
+            with self.subTest(bad_ver_len=len(bad_ver)):
+                with self.assertRaises(cli.UpdaterError):
+                    cli.version_key(bad_ver)
+                payload = json.dumps({"version": bad_ver, "execution_id": "123"}).encode()
+                urlopen, _ = make_router({cli.HUB_RELEASES_URL: (payload, None)})
+                with self.assertRaises(cli.UpdaterError):
+                    cli.resolve_upstream("app", machine="x86_64", urlopen=urlopen)
+
+        long_exec_payload = json.dumps({"version": "2.36.0", "execution_id": "1" * 33}).encode()
+        urlopen_exec, _ = make_router({cli.HUB_RELEASES_URL: (long_exec_payload, None)})
+        with self.assertRaises(cli.UpdaterError):
+            cli.resolve_upstream("app", machine="x86_64", urlopen=urlopen_exec)
+
+        # 4. save_state wraps OSError in UpdaterError; _clear_notified_variant suppresses UpdaterError
+        with mock.patch.object(cli, "atomic_write_bytes", side_effect=PermissionError("ro")):
+            with self.assertRaises(cli.UpdaterError):
+                cli.save_state(self.paths, {"last_notified": {"app": "2.36.0"}})
+
+        cli.save_state(self.paths, {"last_notified": {"app": "2.36.0"}})
+        with mock.patch.object(cli, "atomic_write_bytes", side_effect=PermissionError("ro")):
+            cli._clear_notified_variant("app", self.paths)  # must not raise
+
+    def test_open_url_caches_ssl_context_and_opener_across_calls(self) -> None:
+        real_ctx = ssl.create_default_context
+        real_build_opener = urllib.request.build_opener
+
+        def fake_https_open(_self: object, _req: object) -> urllib.response.addinfourl:
+            resp = urllib.response.addinfourl(
+                io.BytesIO(b"ok"), email.message.Message(), "https://example.com/ok", code=200
+            )
+            resp.msg = "OK"
+            return resp
+
+        with mock.patch.object(cli, "_DEFAULT_SSL_CONTEXT", None), mock.patch.object(
+            cli, "_DEFAULT_OPENER", None
+        ), mock.patch.object(
+            cli.ssl, "create_default_context", side_effect=real_ctx
+        ) as mock_ctx, mock.patch.object(
+            cli.urllib.request, "build_opener", side_effect=real_build_opener
+        ) as mock_opener, mock.patch.object(
+            urllib.request.HTTPSHandler, "https_open", fake_https_open
+        ):
+            urlopen, _ = make_router({"https://example.com/a": (b"a", None)})
+            with cli._open_url("https://example.com/a", urlopen=urlopen):
+                pass
+            with cli._open_url("https://example.com/a", urlopen=urlopen):
+                pass
+            self.assertEqual(mock_ctx.call_count, 1)
+            self.assertEqual(mock_opener.call_count, 0)
+
+            with cli._open_url("https://example.com/ok"):
+                pass
+            with cli._open_url("https://example.com/ok"):
+                pass
+            self.assertEqual(mock_ctx.call_count, 1)
+            self.assertEqual(mock_opener.call_count, 1)
 
 
 class TestAtomicSwapAndLock(BaseUpdaterTestCase):
@@ -1977,6 +2482,142 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")
         self.assertIsNone(cli.get_installed_version("ide", self.paths)[0])
         self.assertNotIn(cli.IDE_RELEASES_URL, seen)
+
+    def test_cmd_check_all_uses_two_parallel_http_calls_with_deterministic_order_and_errors(
+        self,
+    ) -> None:
+        self._seed_installed_variant("app", "2.37.0")  # newer than upstream 2.36.0 -> up to date
+        self._seed_installed_variant("ide", "custom")  # custom -> up to date
+
+        hub_rel = json.dumps({"version": "2.36.0", "execution_id": "10"}).encode()
+        ide_rel = json.dumps({"version": "2.9.0"}).encode()
+        barrier = threading.Barrier(2, timeout=5)
+        seen_urls: list[str] = []
+        seen_lock = threading.Lock()
+
+        def parallel_urlopen(req: object, timeout: int = 30, context: object = None) -> FakeResponse:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            with seen_lock:
+                seen_urls.append(url)
+            if url == cli.HUB_RELEASES_URL:
+                barrier.wait()
+                return FakeResponse(hub_rel)
+            if url == cli.IDE_RELEASES_URL:
+                barrier.wait()
+                return FakeResponse(ide_rel)
+            raise AssertionError(f"Unexpected URL requested: {url}")
+
+        json_out = io.StringIO()
+        rc = cli.main(
+            ["check", "--json"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=parallel_urlopen,
+            env={},
+            is_tty=False,
+            out=json_out,
+            err=io.StringIO(),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_urls), 2)
+        self.assertEqual(set(seen_urls), {cli.HUB_RELEASES_URL, cli.IDE_RELEASES_URL})
+        payload = json.loads(json_out.getvalue())
+        self.assertEqual([item["variant"] for item in payload], ["app", "ide"])
+        self.assertFalse(payload[0]["update_available"])
+        self.assertFalse(payload[1]["update_available"])
+
+        # Deterministic error propagation: even if ide fails first, app's error is reported first
+        ide_failed = threading.Event()
+
+        def dual_failing_urlopen(req: object, timeout: int = 30, context: object = None) -> FakeResponse:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url == cli.IDE_RELEASES_URL:
+                ide_failed.set()
+                raise urllib.error.URLError("ide failure")
+            if url == cli.HUB_RELEASES_URL:
+                ide_failed.wait(timeout=5)
+                raise urllib.error.URLError("app failure")
+            raise AssertionError(f"Unexpected URL requested: {url}")
+
+        err_out = io.StringIO()
+        rc_err = cli.main(
+            ["check"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=dual_failing_urlopen,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+            err=err_out,
+        )
+        self.assertEqual(rc_err, 1)
+        self.assertIn("app failure", err_out.getvalue())
+
+    def test_main_update_explicit_mode_uninstalled_and_under_lock_reread(self) -> None:
+        urlopen_never, seen = make_router({})
+
+        for mode_arg, canonical in (("ide", "ide"), ("agent", "app")):
+            with self.subTest(mode=mode_arg):
+                err = io.StringIO()
+                rc = cli.main(
+                    ["update", "--mode", mode_arg],
+                    paths=self.paths,
+                    machine="x86_64",
+                    urlopen=urlopen_never,
+                    disk_usage=self.ok_disk,
+                    env={},
+                    is_tty=False,
+                    out=io.StringIO(),
+                    err=err,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn(f"install --mode {canonical}", err.getvalue())
+                self.assertEqual(seen, [])
+
+        # Dry-run on uninstalled explicit variant fails cleanly without creating lock
+        if self.paths.lock_path.exists():
+            self.paths.lock_path.unlink()
+        err_dry = io.StringIO()
+        rc_dry = cli.main(
+            ["update", "--mode", "ide", "--dry-run"],
+            paths=self.paths,
+            machine="x86_64",
+            urlopen=urlopen_never,
+            disk_usage=self.ok_disk,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+            err=err_dry,
+        )
+        self.assertEqual(rc_dry, 1)
+        self.assertIn("install --mode ide", err_dry.getvalue())
+        self.assertFalse(self.paths.lock_path.exists())
+
+        # update --mode all re-reads installed variants inside FileLock
+        self._seed_installed_variant("app", "2.35.0")
+        real_enter = cli.FileLock.__enter__
+
+        def uninstall_before_lock_returns(lock_self: object) -> object:
+            res = real_enter(lock_self)
+            cli._remove_path(self.paths.variant_root("app"))
+            return res
+
+        out_reread = io.StringIO()
+        with mock.patch.object(cli.FileLock, "__enter__", uninstall_before_lock_returns):
+            rc_reread = cli.main(
+                ["update", "--mode", "all"],
+                paths=self.paths,
+                machine="x86_64",
+                urlopen=urlopen_never,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=out_reread,
+                err=io.StringIO(),
+            )
+        self.assertEqual(rc_reread, 0)
+        self.assertIn("No Antigravity variants are currently installed.", out_reread.getvalue())
+        self.assertEqual(seen, [])
 
     def test_top_level_help_lists_public_subcommands_and_hides_internal_plumbing(self) -> None:
         help_text = cli.build_parser().format_help()

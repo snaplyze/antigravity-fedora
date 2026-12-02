@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import concurrent.futures
 import contextlib
 import errno
 import fcntl
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import platform
@@ -23,6 +25,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,11 +43,15 @@ WAYLAND_FLAGS = (
     "--enable-zero-copy"
 )
 
-VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
-EXEC_ID_RE = re.compile(r"\d+")
+VERSION_RE = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
+EXEC_ID_RE = re.compile(r"[0-9]{1,32}")
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 MIN_FREE_BYTES = 500 * 1024 * 1024
+MAX_JSON_BYTES = 2 * 1024 * 1024
+MAX_SUMS_BYTES = 64 * 1024
+MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_SELF_UPDATE_BYTES = 2 * 1024 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 LEGACY_MARKER = "/usr/share/antigravity"
@@ -125,11 +132,9 @@ VARIANT_ALIASES: dict[str, str] = {"agent": "app"}
 
 @dataclass(frozen=True)
 class ReleaseInfo:
-    variant: str
     version: str
     url: str
     sha256: str | None = None
-    execution_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -345,10 +350,24 @@ def resolve_arch(machine: str | None = None) -> tuple[str, str]:
 
 
 def version_key(version: str) -> tuple[int, ...]:
-    cleaned = version.strip().lstrip("v")
+    cleaned = version.strip().removeprefix("v")
     if not VERSION_RE.fullmatch(cleaned):
         raise UpdaterError(f"Invalid version string: {version!r}")
     return tuple(int(part) for part in cleaned.split("."))
+
+
+def is_update_available(installed_ver: str | None, latest_ver: str) -> bool:
+    latest_key = version_key(latest_ver)
+    if installed_ver is None:
+        return True
+    cleaned_installed = installed_ver.strip()
+    if cleaned_installed == "custom":
+        return False
+    try:
+        installed_key = version_key(cleaned_installed)
+    except UpdaterError:
+        return False
+    return latest_key > installed_key
 
 
 def require_https(url: str) -> str:
@@ -385,6 +404,37 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_HTTP_CACHE_LOCK = threading.Lock()
+_DEFAULT_SSL_CONTEXT: ssl.SSLContext | None = None
+_DEFAULT_OPENER: urllib.request.OpenerDirector | None = None
+
+
+def _get_default_ssl_context() -> ssl.SSLContext:
+    global _DEFAULT_SSL_CONTEXT
+    ctx = _DEFAULT_SSL_CONTEXT
+    if ctx is not None:
+        return ctx
+    with _HTTP_CACHE_LOCK:
+        if _DEFAULT_SSL_CONTEXT is None:
+            _DEFAULT_SSL_CONTEXT = ssl.create_default_context()
+        return _DEFAULT_SSL_CONTEXT
+
+
+def _get_default_opener() -> urllib.request.OpenerDirector:
+    global _DEFAULT_OPENER
+    opener = _DEFAULT_OPENER
+    if opener is not None:
+        return opener
+    context = _get_default_ssl_context()
+    with _HTTP_CACHE_LOCK:
+        if _DEFAULT_OPENER is None:
+            _DEFAULT_OPENER = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=context),
+                _HttpsOnlyRedirectHandler(),
+            )
+        return _DEFAULT_OPENER
+
+
 def _open_url(
     url: str,
     *,
@@ -397,23 +447,46 @@ def _open_url(
     if accept:
         headers["Accept"] = accept
     req = urllib.request.Request(url, headers=headers)
-    context = ssl.create_default_context()
     try:
         if urlopen is urllib.request.urlopen:
-            opener = urllib.request.build_opener(
-                urllib.request.HTTPSHandler(context=context),
-                _HttpsOnlyRedirectHandler(),
-            )
-            return opener.open(req, timeout=timeout)
-        return urlopen(req, timeout=timeout, context=context)
+            return _get_default_opener().open(req, timeout=timeout)
+        return urlopen(req, timeout=timeout, context=_get_default_ssl_context())
     except urllib.error.HTTPError as exc:
         code = exc.code
         exc.close()
         raise UpdaterError(f"HTTP {code} fetching {url}") from exc
     except urllib.error.URLError as exc:
         raise UpdaterError(f"Network error fetching {url}: {exc.reason}") from exc
-    except OSError as exc:
+    except (http.client.HTTPException, OSError) as exc:
         raise UpdaterError(f"Network error fetching {url}: {exc}") from exc
+
+
+def _read_bounded(resp: Any, max_bytes: int, label: str) -> bytes:
+    headers = getattr(resp, "headers", None)
+    raw_cl = headers.get("Content-Length") if headers else None
+    if raw_cl is not None:
+        try:
+            declared_len = int(raw_cl)
+        except ValueError:
+            declared_len = None
+        if declared_len is not None and declared_len > max_bytes:
+            raise UpdaterError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            remaining = max_bytes - total + 1
+            chunk = resp.read(min(DOWNLOAD_CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise UpdaterError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+            chunks.append(chunk)
+    except (http.client.HTTPException, OSError) as exc:
+        raise UpdaterError(f"Network error reading {label}: {exc}") from exc
+    return b"".join(chunks)
 
 
 def http_get_json(
@@ -421,43 +494,98 @@ def http_get_json(
     *,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
     timeout: int = 30,
+    max_bytes: int = MAX_JSON_BYTES,
 ) -> Any:
     with _open_url(url, urlopen=urlopen, timeout=timeout, accept="application/json") as resp:
-        raw = resp.read()
+        raw = _read_bounded(resp, max_bytes, f"JSON response from {url}")
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise UpdaterError(f"Malformed JSON response from {url}: {exc}") from exc
 
 
-def _extract_release_record(payload: Any, source_url: str) -> tuple[str, str]:
-    entry: Any
+def _parse_release_entry(
+    entry: Mapping[str, Any],
+    *,
+    require_exec_id: bool,
+) -> tuple[str, str | None] | None:
+    raw_version = entry.get("version")
+    if not isinstance(raw_version, str):
+        return None
+    ver = raw_version.strip()
+    if not VERSION_RE.fullmatch(ver):
+        return None
+    raw_exec_id = entry.get("execution_id")
+    exec_id: str | None = None
+    if isinstance(raw_exec_id, (int, str)) and not isinstance(raw_exec_id, bool):
+        candidate = str(raw_exec_id).strip()
+        if EXEC_ID_RE.fullmatch(candidate):
+            exec_id = candidate
+    if require_exec_id and exec_id is None:
+        return None
+    return ver, exec_id
+
+
+def _extract_release_record(
+    payload: Any,
+    source_url: str,
+    *,
+    require_exec_id: bool = True,
+) -> tuple[str, str | None]:
     if isinstance(payload, dict):
-        entry = payload
-    elif isinstance(payload, list):
+        parsed = _parse_release_entry(payload, require_exec_id=require_exec_id)
+        if parsed is None:
+            raw_version = payload.get("version")
+            if not isinstance(raw_version, str) or not VERSION_RE.fullmatch(raw_version.strip()):
+                raise UpdaterError(f"Invalid version in {source_url}: {raw_version!r}")
+            raise UpdaterError(f"Invalid execution_id in {source_url}: {payload.get('execution_id')!r}")
+        return parsed
+
+    if isinstance(payload, list):
         dict_entries = [item for item in payload if isinstance(item, dict)]
         if not dict_entries:
             raise UpdaterError(f"Empty or invalid releases list from {source_url}")
-        valid_entries = [
-            item
+        parsed_entries = [
+            parsed
             for item in dict_entries
-            if isinstance(item.get("version"), str)
-            and VERSION_RE.fullmatch(item["version"].strip())
+            if (parsed := _parse_release_entry(item, require_exec_id=require_exec_id)) is not None
         ]
-        if not valid_entries:
-            raise UpdaterError(f"No valid version found in releases payload from {source_url}")
-        entry = max(valid_entries, key=lambda item: version_key(item["version"]))
-    else:
-        raise UpdaterError(f"Unexpected releases payload type from {source_url}")
+        if not parsed_entries:
+            raise UpdaterError(f"No valid release record found in releases payload from {source_url}")
+        return max(
+            parsed_entries,
+            key=lambda rec: (version_key(rec[0]), int(rec[1]) if rec[1] is not None else -1),
+        )
 
-    raw_version = entry.get("version")
-    raw_exec_id = entry.get("execution_id")
-    if not isinstance(raw_version, str) or not VERSION_RE.fullmatch(raw_version.strip()):
-        raise UpdaterError(f"Invalid version in {source_url}: {raw_version!r}")
-    exec_id_str = str(raw_exec_id).strip() if raw_exec_id is not None else ""
-    if not EXEC_ID_RE.fullmatch(exec_id_str):
-        raise UpdaterError(f"Invalid execution_id in {source_url}: {raw_exec_id!r}")
-    return raw_version.strip(), exec_id_str
+    raise UpdaterError(f"Unexpected releases payload type from {source_url}")
+
+
+def _resolve_ide_download(
+    expected_version: str,
+    api_arch: str,
+    *,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> tuple[str, str]:
+    update_url = IDE_UPDATE_API_TMPL.format(api_arch=api_arch)
+    update_payload = http_get_json(update_url, urlopen=urlopen)
+    if not isinstance(update_payload, dict):
+        raise UpdaterError(f"Unexpected update API payload from {update_url}")
+
+    raw_sha = update_payload.get("sha256hash")
+    raw_download_url = update_payload.get("url")
+    if not isinstance(raw_sha, str) or not SHA256_RE.fullmatch(raw_sha.strip()):
+        raise UpdaterError(f"Missing or invalid sha256hash from {update_url}")
+    if not isinstance(raw_download_url, str) or not raw_download_url.strip():
+        raise UpdaterError(f"Missing download url from {update_url}")
+
+    quoted_url = quote_url_path(raw_download_url.strip())
+    require_https(quoted_url)
+    path_versions = VERSION_RE.findall(urllib.parse.urlsplit(quoted_url).path)
+    if path_versions and expected_version not in path_versions:
+        raise UpdaterError(
+            f"IDE version mismatch between releases ({expected_version}) and download URL ({quoted_url})"
+        )
+    return quoted_url, raw_sha.strip().lower()
 
 
 def resolve_upstream(
@@ -465,49 +593,80 @@ def resolve_upstream(
     *,
     machine: str | None = None,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
+    include_download: bool = True,
 ) -> ReleaseInfo:
     api_arch, tar_arch = resolve_arch(machine)
     if variant_key == "app":
         payload = http_get_json(HUB_RELEASES_URL, urlopen=urlopen)
-        ver, exec_id = _extract_release_record(payload, HUB_RELEASES_URL)
+        ver, exec_id = _extract_release_record(payload, HUB_RELEASES_URL, require_exec_id=True)
+        if exec_id is None:
+            raise UpdaterError(f"Invalid execution_id in {HUB_RELEASES_URL}: None")
         url = f"{HUB_DOWNLOAD_BASE}/{ver}-{exec_id}/{tar_arch}/Antigravity.tar.gz"
-        return ReleaseInfo(variant="app", version=ver, url=url, sha256=None, execution_id=exec_id)
+        return ReleaseInfo(version=ver, url=url, sha256=None)
 
     if variant_key == "ide":
         releases_payload = http_get_json(IDE_RELEASES_URL, urlopen=urlopen)
-        ver, exec_id = _extract_release_record(releases_payload, IDE_RELEASES_URL)
-
-        update_url = IDE_UPDATE_API_TMPL.format(api_arch=api_arch)
-        update_payload = http_get_json(update_url, urlopen=urlopen)
-        if not isinstance(update_payload, dict):
-            raise UpdaterError(f"Unexpected update API payload from {update_url}")
-
-        raw_sha = update_payload.get("sha256hash")
-        raw_download_url = update_payload.get("url")
-        if not isinstance(raw_sha, str) or not SHA256_RE.fullmatch(raw_sha.strip()):
-            raise UpdaterError(f"Missing or invalid sha256hash from {update_url}")
-        if not isinstance(raw_download_url, str) or not raw_download_url.strip():
-            raise UpdaterError(f"Missing download url from {update_url}")
-
-        quoted_url = quote_url_path(raw_download_url.strip())
-        require_https(quoted_url)
-        return ReleaseInfo(
-            variant="ide",
-            version=ver,
-            url=quoted_url,
-            sha256=raw_sha.strip().lower(),
-            execution_id=exec_id,
-        )
+        ver, _ = _extract_release_record(releases_payload, IDE_RELEASES_URL, require_exec_id=False)
+        if not include_download:
+            return ReleaseInfo(version=ver, url="", sha256=None)
+        quoted_url, sha256 = _resolve_ide_download(ver, api_arch, urlopen=urlopen)
+        return ReleaseInfo(version=ver, url=quoted_url, sha256=sha256)
 
     raise UpdaterError(f"Unsupported variant: {variant_key}")
 
 
+def _resolve_upstreams(
+    targets: Sequence[str],
+    *,
+    machine: str | None = None,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    include_download: bool = False,
+) -> dict[str, tuple[ReleaseInfo | None, UpdaterError | None]]:
+    if len(targets) <= 1:
+        outcomes: dict[str, tuple[ReleaseInfo | None, UpdaterError | None]] = {}
+        for key in targets:
+            try:
+                outcomes[key] = (
+                    resolve_upstream(
+                        key,
+                        machine=machine,
+                        urlopen=urlopen,
+                        include_download=include_download,
+                    ),
+                    None,
+                )
+            except UpdaterError as exc:
+                outcomes[key] = (None, exc)
+        return outcomes
+
+    outcomes = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(targets))) as pool:
+        futures = {
+            key: pool.submit(
+                resolve_upstream,
+                key,
+                machine=machine,
+                urlopen=urlopen,
+                include_download=include_download,
+            )
+            for key in targets
+        }
+        for key in targets:
+            try:
+                outcomes[key] = (futures[key].result(), None)
+            except UpdaterError as exc:
+                outcomes[key] = (None, exc)
+    return outcomes
+
+
 def resolve_custom_url(variant_key: str, url: str) -> ReleaseInfo:
+    normalize_variant(variant_key)
     quoted = quote_url_path(url.strip())
     require_https(quoted)
-    match = VERSION_RE.search(quoted)
+    path = urllib.parse.urlsplit(quoted).path
+    match = VERSION_RE.search(path)
     ver = match.group(0) if match else "custom"
-    return ReleaseInfo(variant=variant_key, version=ver, url=quoted, sha256=None)
+    return ReleaseInfo(version=ver, url=quoted, sha256=None)
 
 
 def check_disk_space(
@@ -534,6 +693,7 @@ def download_and_verify(
     *,
     expected_sha256: str | None = None,
     require_content_length: bool = True,
+    max_bytes: int = MAX_ARCHIVE_BYTES,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
 ) -> str:
     expected_length: int | None = None
@@ -549,17 +709,34 @@ def download_and_verify(
                 raise UpdaterError(f"Invalid Content-Length header ({raw_cl!r}) from {url}") from exc
             if expected_length <= 0:
                 raise UpdaterError(f"Invalid Content-Length header ({expected_length}) from {url}")
+            if expected_length > max_bytes:
+                raise UpdaterError(
+                    f"Download from {url} exceeds maximum allowed size ({max_bytes} bytes)"
+                )
         elif require_content_length:
             raise UpdaterError(f"Missing Content-Length header from {url}")
 
-        with open(dest_path, "wb") as out:
-            while True:
-                chunk = resp.read(DOWNLOAD_CHUNK_SIZE)
-                if not chunk:
-                    break
-                out.write(chunk)
-                hasher.update(chunk)
-                bytes_written += len(chunk)
+        limit = expected_length if expected_length is not None else max_bytes
+        try:
+            with open(dest_path, "wb") as out:
+                while True:
+                    to_read = min(DOWNLOAD_CHUNK_SIZE, limit - bytes_written + 1)
+                    chunk = resp.read(to_read)
+                    if not chunk:
+                        break
+                    bytes_written += len(chunk)
+                    if expected_length is not None and bytes_written > expected_length:
+                        raise UpdaterError(
+                            f"Download from {url} exceeded declared Content-Length ({expected_length} bytes)"
+                        )
+                    if bytes_written > max_bytes:
+                        raise UpdaterError(
+                            f"Download from {url} exceeds maximum allowed size ({max_bytes} bytes)"
+                        )
+                    out.write(chunk)
+                    hasher.update(chunk)
+        except (http.client.HTTPException, OSError) as exc:
+            raise UpdaterError(f"Network or I/O error downloading {url}: {exc}") from exc
 
     if expected_length is not None and bytes_written != expected_length:
         raise UpdaterError(
@@ -1391,11 +1568,28 @@ def _swap_versioned_bundle(
     return result
 
 
+def _ensure_release_download(
+    variant_key: str,
+    release: ReleaseInfo,
+    *,
+    machine: str | None = None,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> ReleaseInfo:
+    if release.url:
+        return release
+    if variant_key == "ide":
+        api_arch, _ = resolve_arch(machine)
+        quoted_url, sha256 = _resolve_ide_download(release.version, api_arch, urlopen=urlopen)
+        return ReleaseInfo(version=release.version, url=quoted_url, sha256=sha256)
+    raise UpdaterError(f"Missing download URL for {variant_key}")
+
+
 def _install_or_update_variant(
     variant_key: str,
     paths: Paths,
     *,
     custom_url: str | None = None,
+    release: ReleaseInfo | None = None,
     dry_run: bool = False,
     assume_yes: bool = False,
     force: bool = False,
@@ -1414,19 +1608,42 @@ def _install_or_update_variant(
     tty = sys.stdin.isatty() if is_tty is None else is_tty
     variant = VARIANTS[variant_key]
 
-    release = (
-        resolve_custom_url(variant_key, custom_url)
-        if custom_url
-        else resolve_upstream(variant_key, machine=machine, urlopen=urlopen)
-    )
+    if custom_url:
+        resolved_release = resolve_custom_url(variant_key, custom_url)
+    elif release is not None:
+        resolved_release = release
+    else:
+        resolved_release = resolve_upstream(
+            variant_key,
+            machine=machine,
+            urlopen=urlopen,
+            include_download=False,
+        )
 
     installed_ver, _ = get_installed_version(variant_key, paths)
     if (
         not force
         and not custom_url
         and installed_ver is not None
-        and installed_ver == release.version
+        and not is_update_available(installed_ver, resolved_release.version)
     ):
+        try:
+            installed_key = version_key(installed_ver)
+        except UpdaterError:
+            print(
+                f"{variant.pretty_name} has a custom installation ({installed_ver}); "
+                f"pass --force to replace with {resolved_release.version}.",
+                file=stream,
+            )
+            return 0, False
+        latest_key = version_key(resolved_release.version)
+        if installed_key > latest_key:
+            print(
+                f"{variant.pretty_name} {installed_ver} is newer than upstream {resolved_release.version}; "
+                "pass --force to downgrade.",
+                file=stream,
+            )
+            return 0, False
         print(f"{variant.pretty_name} is already up to date ({installed_ver}).", file=stream)
         _run_legacy_migrations(
             variant_key,
@@ -1441,9 +1658,15 @@ def _install_or_update_variant(
         return 0, True
 
     if dry_run:
-        action = "install" if installed_ver is None else f"update ({installed_ver} -> {release.version})"
+        resolved_release = _ensure_release_download(
+            variant_key,
+            resolved_release,
+            machine=machine,
+            urlopen=urlopen,
+        )
+        action = "install" if installed_ver is None else f"update ({installed_ver} -> {resolved_release.version})"
         print(
-            f"[dry-run] Would {action} {variant.pretty_name} from {release.url}",
+            f"[dry-run] Would {action} {variant.pretty_name} from {resolved_release.url}",
             file=stream,
         )
         for legacy_dir in paths.legacy_user_dirs(variant_key):
@@ -1477,18 +1700,26 @@ def _install_or_update_variant(
     _cleanup_stale_staging(paths.staging_dir(variant_key))
     check_disk_space(paths.variant_root(variant_key), disk_usage=disk_usage)
 
+    resolved_release = _ensure_release_download(
+        variant_key,
+        resolved_release,
+        machine=machine,
+        urlopen=urlopen,
+    )
+
     staging_root = paths.staging_dir(variant_key)
     staging_root.mkdir(parents=True, exist_ok=True)
     staging_run = Path(tempfile.mkdtemp(prefix="stage-", dir=str(staging_root)))
 
     try:
         archive_path = staging_run / "package.tar.gz"
-        require_cl = release.sha256 is None
+        require_cl = resolved_release.sha256 is None
         download_and_verify(
-            release.url,
+            resolved_release.url,
             archive_path,
-            expected_sha256=release.sha256,
+            expected_sha256=resolved_release.sha256,
             require_content_length=require_cl,
+            max_bytes=MAX_ARCHIVE_BYTES,
             urlopen=urlopen,
         )
 
@@ -1502,7 +1733,7 @@ def _install_or_update_variant(
         os.chmod(binary_path, current_mode | 0o111)
         atomic_write_bytes(
             extracted_dir / "version.txt",
-            f"{release.version}\n".encode("utf-8"),
+            f"{resolved_release.version}\n".encode("utf-8"),
             mode=0o644,
         )
 
@@ -1571,7 +1802,7 @@ def _install_or_update_variant(
         repositioned = bool(
             _swap_versioned_bundle(
                 variant_key,
-                release.version,
+                resolved_release.version,
                 extracted_dir,
                 paths,
                 post_swap=_integrate,
@@ -1580,7 +1811,7 @@ def _install_or_update_variant(
         )
         _prune_old_versions(
             paths.versions_dir(variant_key),
-            keep_name=release.version,
+            keep_name=resolved_release.version,
             proc_root=paths.proc_root,
             out=stream,
         )
@@ -1589,7 +1820,7 @@ def _install_or_update_variant(
 
     _clear_notified_variant(variant_key, paths)
     removed_legacy_dirs = _cleanup_legacy_user_dirs(variant_key, paths, out=stream)
-    print(f"Installed {variant.pretty_name} {release.version}.", file=stream)
+    print(f"Installed {variant.pretty_name} {resolved_release.version}.", file=stream)
     for legacy_dir in removed_legacy_dirs:
         print(f"Removed legacy user directory {legacy_dir}.", file=stream)
     if repositioned:
@@ -1620,6 +1851,7 @@ def install_or_update_variant(
     paths: Paths,
     *,
     custom_url: str | None = None,
+    release: ReleaseInfo | None = None,
     dry_run: bool = False,
     assume_yes: bool = False,
     force: bool = False,
@@ -1637,6 +1869,7 @@ def install_or_update_variant(
         variant_key,
         paths,
         custom_url=custom_url,
+        release=release,
         dry_run=dry_run,
         assume_yes=assume_yes,
         force=force,
@@ -1728,8 +1961,8 @@ def self_update(
     raw_tag = release.get("tag_name")
     if not isinstance(raw_tag, str) or not raw_tag.strip():
         raise UpdaterError("GitHub release payload missing tag_name")
-    latest_ver = raw_tag.strip().lstrip("v")
-    latest_key = version_key(latest_ver)
+    latest_key = version_key(raw_tag)
+    latest_ver = raw_tag.strip().removeprefix("v")
     current_key = version_key(VERSION)
 
     if not force and latest_key <= current_key:
@@ -1743,7 +1976,7 @@ def self_update(
     sums_url, script_url = _resolve_self_update_assets(release)
 
     with _open_url(sums_url, urlopen=urlopen, timeout=30) as resp:
-        raw_sums = resp.read()
+        raw_sums = _read_bounded(resp, MAX_SUMS_BYTES, f"SHA256SUMS from {sums_url}")
     try:
         sums_text = raw_sums.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -1763,6 +1996,7 @@ def self_update(
             tmp_path,
             expected_sha256=expected_sha,
             require_content_length=False,
+            max_bytes=MAX_SELF_UPDATE_BYTES,
             urlopen=urlopen,
         )
         with open(tmp_path, "r+b") as fh:
@@ -1828,14 +2062,17 @@ def load_state(paths: Paths) -> dict[str, dict[str, str]]:
 
 def save_state(paths: Paths, state: Mapping[str, Any]) -> None:
     data = json.dumps(state, indent=2) + "\n"
-    atomic_write_bytes(paths.notify_state_path, data.encode("utf-8"), mode=0o600)
+    try:
+        atomic_write_bytes(paths.notify_state_path, data.encode("utf-8"), mode=0o600)
+    except OSError as exc:
+        raise UpdaterError(f"Failed to save notification state to {paths.notify_state_path}: {exc}") from exc
 
 
 def _clear_notified_variant(variant_key: str, paths: Paths) -> None:
     state = load_state(paths)
     if variant_key in state["last_notified"]:
         state["last_notified"].pop(variant_key, None)
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, UpdaterError):
             save_state(paths, state)
 
 
@@ -2154,12 +2391,7 @@ def cmd_background_check(
     out: Any = None,
 ) -> int:
     stream = sys.stdout if out is None else out
-    installed: dict[str, str] = {}
-    for key in VARIANTS:
-        ver, _ = get_installed_version(key, paths)
-        if ver is not None:
-            installed[key] = ver
-    if not installed:
+    if not any(get_installed_version(key, paths)[0] is not None for key in VARIANTS):
         return 0
 
     if not is_online(paths, run_cmd=run_cmd):
@@ -2167,26 +2399,42 @@ def cmd_background_check(
 
     try:
         with FileLock(paths.lock_path):
+            installed: dict[str, str] = {}
+            for key in VARIANTS:
+                ver, _ = get_installed_version(key, paths)
+                if ver is not None:
+                    installed[key] = ver
+            if not installed:
+                return 0
+
             config = load_config(paths)
-            outdated: dict[str, str] = {}
+            outcomes = _resolve_upstreams(
+                list(installed.keys()),
+                machine=machine,
+                urlopen=urlopen,
+                include_download=False,
+            )
+
+            outdated: dict[str, ReleaseInfo] = {}
             for key, installed_ver in installed.items():
-                try:
-                    release = resolve_upstream(key, machine=machine, urlopen=urlopen)
-                except UpdaterError as exc:
-                    print(f"Background check skipped {key}: {exc}", file=stream)
+                release, err = outcomes[key]
+                if err is not None:
+                    print(f"Background check skipped {key}: {err}", file=stream)
                     continue
-                if installed_ver != release.version:
-                    outdated[key] = release.version
+                assert release is not None
+                if is_update_available(installed_ver, release.version):
+                    outdated[key] = release
 
             if not outdated:
                 return 0
 
             if config["auto_update"]:
-                for key in outdated:
+                for key, release in outdated.items():
                     try:
                         install_or_update_variant(
                             key,
                             paths,
+                            release=release,
                             defer_if_running=True,
                             assume_yes=False,
                             is_tty=False,
@@ -2204,9 +2452,9 @@ def cmd_background_check(
             state = load_state(paths)
             last_notified = state["last_notified"]
             to_notify = {
-                key: ver
-                for key, ver in outdated.items()
-                if last_notified.get(key) != ver
+                key: release.version
+                for key, release in outdated.items()
+                if last_notified.get(key) != release.version
             }
             if not to_notify:
                 return 0
@@ -2218,7 +2466,10 @@ def cmd_background_check(
                 which=which,
             ):
                 last_notified.update(to_notify)
-                save_state(paths, state)
+                try:
+                    save_state(paths, state)
+                except UpdaterError as exc:
+                    print(f"Background check failed to save state: {exc}", file=stream)
     except LockError:
         return 0
 
@@ -2236,12 +2487,16 @@ def cmd_check(
 ) -> int:
     stream = sys.stdout if out is None else out
     targets = list(VARIANTS.keys()) if mode == "all" else [normalize_variant(mode)]
+    outcomes = _resolve_upstreams(targets, machine=machine, urlopen=urlopen, include_download=False)
     results: list[dict[str, Any]] = []
 
     for key in targets:
+        release, err = outcomes[key]
+        if err is not None:
+            raise err
+        assert release is not None
         installed_ver, install_path = get_installed_version(key, paths)
-        release = resolve_upstream(key, machine=machine, urlopen=urlopen)
-        update_available = installed_ver is None or installed_ver != release.version
+        update_available = is_update_available(installed_ver, release.version)
         results.append(
             {
                 "variant": key,
@@ -2727,17 +2982,33 @@ def main(
 
         if args.command == "update":
             if args.mode == "all":
-                targets = [
+                pre_targets = [
                     key for key in VARIANTS if get_installed_version(key, resolved_paths)[0] is not None
                 ]
-                if not targets:
+                if not pre_targets:
                     print("No Antigravity variants are currently installed.", file=stdout)
                     return 0
+                explicit_target: str | None = None
             else:
-                targets = [normalize_variant(args.mode)]
+                explicit_target = normalize_variant(args.mode)
 
             lock_ctx = contextlib.nullcontext() if args.dry_run else FileLock(resolved_paths.lock_path)
             with lock_ctx:
+                if explicit_target is None:
+                    targets = [
+                        key for key in VARIANTS if get_installed_version(key, resolved_paths)[0] is not None
+                    ]
+                    if not targets:
+                        print("No Antigravity variants are currently installed.", file=stdout)
+                        return 0
+                else:
+                    if get_installed_version(explicit_target, resolved_paths)[0] is None:
+                        raise UpdaterError(
+                            f"{VARIANTS[explicit_target].pretty_name} is not installed. "
+                            f"Run 'antigravity-update install --mode {explicit_target}' to install it."
+                        )
+                    targets = [explicit_target]
+
                 for key in targets:
                     install_or_update_variant(
                         key,
