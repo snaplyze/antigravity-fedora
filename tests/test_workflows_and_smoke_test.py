@@ -3,74 +3,69 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
-import sys
-import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from typing import Any
 
-try:
-    import yaml
-except ImportError:
-    yaml = None
+import yaml
 
-from test_core_updater import build_hub_tarball, build_ide_tarball, cli
+if __package__:
+    from .support import (
+        INSTALL_SH,
+        REPO_ROOT,
+        SCRIPT_PATH,
+        SMOKE_SCRIPT,
+        UNINSTALL_SH,
+        WORKFLOWS_DIR,
+        FakeResponse,
+        ShimTestCase,
+        build_hub_tarball,
+        build_ide_tarball,
+        cli,
+        smoke_test,
+        write_stub_cli,
+    )
+else:
+    from support import (
+        INSTALL_SH,
+        REPO_ROOT,
+        SCRIPT_PATH,
+        SMOKE_SCRIPT,
+        UNINSTALL_SH,
+        WORKFLOWS_DIR,
+        FakeResponse,
+        ShimTestCase,
+        build_hub_tarball,
+        build_ide_tarball,
+        cli,
+        smoke_test,
+        write_stub_cli,
+    )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 RELEASE_WORKFLOW = WORKFLOWS_DIR / "release.yml"
 SMOKE_WORKFLOW = WORKFLOWS_DIR / "upstream-smoke-test.yml"
 CI_WORKFLOW = WORKFLOWS_DIR / "ci.yml"
-SMOKE_SCRIPT = REPO_ROOT / ".github" / "scripts" / "upstream-smoke-test.py"
-CLI_SCRIPT = REPO_ROOT / "antigravity-update"
-INSTALL_SH = REPO_ROOT / "install.sh"
 
-_smoke_loader = importlib.machinery.SourceFileLoader("upstream_smoke_test", str(SMOKE_SCRIPT))
-_smoke_spec = importlib.util.spec_from_loader("upstream_smoke_test", _smoke_loader)
-assert _smoke_spec is not None
-smoke_test = importlib.util.module_from_spec(_smoke_spec)
-sys.modules["upstream_smoke_test"] = smoke_test
-_smoke_loader.exec_module(smoke_test)
+_ACTION_REF_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[^\s@]+)$")
+_SNAPSHOT_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", ".ruff_cache"})
 
 
-class FakeHTTPResponse:
-    def __init__(
-        self,
-        body: bytes = b"",
-        *,
-        status: int = 200,
-        headers: dict[str, str] | None = None,
-    ) -> None:
-        self._buf = io.BytesIO(body)
-        self.status = status
-        self.headers = {} if headers is None else dict(headers)
-
-    def read(self, size: int = -1) -> bytes:
-        return self._buf.read(size)
-
-    def __enter__(self) -> FakeHTTPResponse:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self._buf.close()
-
-
-def _load_workflow(path: Path) -> dict:
+def _load_workflow(path: Path) -> dict[str, Any]:
     with open(path, "r", encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
     assert isinstance(data, dict), f"{path} did not parse to a YAML mapping"
     return data
 
 
-def _workflow_triggers(workflow: dict) -> dict:
+def _workflow_triggers(workflow: dict[str, Any]) -> dict[str, Any]:
     # PyYAML 1.1 parses bare `on:` as boolean True.
     triggers = workflow.get("on")
     if triggers is None:
@@ -79,92 +74,113 @@ def _workflow_triggers(workflow: dict) -> dict:
     return triggers
 
 
-@unittest.skipIf(yaml is None, "PyYAML not installed")
-class TestWorkflowDefinitions(unittest.TestCase):
-    def test_release_workflow_structure_and_permissions(self) -> None:
-        wf = _load_workflow(RELEASE_WORKFLOW)
-        triggers = _workflow_triggers(wf)
+def _uses_action(steps: list[dict[str, Any]], prefix: str) -> bool:
+    marker = f"{prefix}@"
+    for step in steps:
+        uses = step.get("uses")
+        if isinstance(uses, str) and uses.startswith(marker):
+            ref = uses[len(marker) :]
+            if _ACTION_REF_RE.fullmatch(ref):
+                return True
+    return False
 
-        self.assertEqual(triggers["push"]["tags"], ["v*.*.*"])
-        self.assertEqual(wf["permissions"], {"contents": "write"})
-        self.assertEqual(wf["concurrency"]["group"], "release-${{ github.ref }}")
-        self.assertFalse(wf["concurrency"]["cancel-in-progress"])
 
-        job = wf["jobs"]["release"]
-        self.assertEqual(job["runs-on"], "ubuntu-latest")
-        self.assertEqual(job["timeout-minutes"], 10)
+def _effective_job_permissions(
+    workflow: dict[str, Any],
+    job: dict[str, Any],
+) -> dict[str, str] | None:
+    if "permissions" in job:
+        raw = job["permissions"]
+    elif "permissions" in workflow:
+        raw = workflow["permissions"]
+    else:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return {str(k): str(v) for k, v in raw.items()}
 
-        steps = job["steps"]
-        self.assertEqual(steps[0]["uses"], "actions/checkout@v7")
 
-        run_scripts = "\n".join(step.get("run", "") for step in steps)
-        self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+$", run_scripts)
-        self.assertIn("VERSION", run_scripts)
-        self.assertIn("python3 -m py_compile", run_scripts)
-        self.assertIn(".github/scripts/upstream-smoke-test.py", run_scripts)
-        self.assertIn("bash -n install.sh uninstall.sh", run_scripts)
-        self.assertIn("python3 -m unittest discover -s tests -v", run_scripts)
-        self.assertIn("sha256sum antigravity-update > SHA256SUMS", run_scripts)
-        self.assertIn("sha256sum -c --strict SHA256SUMS", run_scripts)
-        self.assertIn("gh release create", run_scripts)
-        self.assertIn("dist/antigravity-update", run_scripts)
-        self.assertIn("dist/SHA256SUMS", run_scripts)
-        self.assertIn("--verify-tag", run_scripts)
-        self.assertIn("ruff check .", run_scripts)
-        self.assertIn("shellcheck -S warning install.sh uninstall.sh", run_scripts)
-        setup_actions = [step.get("uses") for step in steps]
-        self.assertIn("actions/setup-python@v7", setup_actions)
+def _effective_step_env(
+    workflow: dict[str, Any],
+    job: dict[str, Any],
+    step: dict[str, Any],
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for scope in (workflow, job, step):
+        env = scope.get("env")
+        if isinstance(env, dict):
+            merged.update(env)
+    return merged
 
-        publish_step = steps[-1]
-        self.assertEqual(publish_step["env"]["GH_TOKEN"], "${{ secrets.GITHUB_TOKEN }}")
 
-    def test_upstream_smoke_test_workflow_structure_and_permissions(self) -> None:
-        wf = _load_workflow(SMOKE_WORKFLOW)
-        triggers = _workflow_triggers(wf)
+def _non_comment_lines(scripts: str) -> str:
+    return "\n".join(
+        line for line in scripts.splitlines() if not line.lstrip().startswith("#")
+    )
 
-        self.assertEqual(triggers["schedule"], [{"cron": "0 6 * * *"}])
-        dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
-        self.assertEqual(dispatch_inputs["resolve_only"]["type"], "boolean")
-        self.assertFalse(dispatch_inputs["resolve_only"]["default"])
 
-        self.assertEqual(wf["permissions"], {"contents": "read"})
-        self.assertEqual(wf["concurrency"]["group"], "upstream-smoke-test")
-        self.assertTrue(wf["concurrency"]["cancel-in-progress"])
+def _runs_tool_on_shims(scripts: str, tool_pattern: str) -> bool:
+    covered: set[str] = set()
+    for line in _non_comment_lines(scripts).splitlines():
+        if re.search(tool_pattern, line):
+            for shim in ("install.sh", "uninstall.sh"):
+                if shim in line:
+                    covered.add(shim)
+    return covered == {"install.sh", "uninstall.sh"}
 
-        job = wf["jobs"]["smoke-test"]
-        self.assertEqual(job["runs-on"], "ubuntu-latest")
-        self.assertEqual(job["timeout-minutes"], 15)
-        self.assertEqual(job["steps"][0]["uses"], "actions/checkout@v7")
 
-        smoke_step = job["steps"][1]
-        self.assertEqual(smoke_step["env"]["RESOLVE_ONLY"], "${{ inputs.resolve_only }}")
-        self.assertIn("python3 .github/scripts/upstream-smoke-test.py", smoke_step["run"])
-        self.assertIn("--resolve-only", smoke_step["run"])
+def _has_py_compile(scripts: str) -> bool:
+    covered: set[str] = set()
+    for line in _non_comment_lines(scripts).splitlines():
+        if re.search(r"\bpython3?\s+-m\s+py_compile\b", line):
+            for target in ("antigravity-update", ".github/scripts/upstream-smoke-test.py"):
+                if target in line:
+                    covered.add(target)
+    return covered == {"antigravity-update", ".github/scripts/upstream-smoke-test.py"}
 
-    def test_ci_workflow_runs_tests_and_lint(self) -> None:
-        wf = _load_workflow(CI_WORKFLOW)
-        triggers = _workflow_triggers(wf)
 
-        self.assertIn("push", triggers)
-        self.assertIn("pull_request", triggers)
-        self.assertEqual(wf["permissions"], {"contents": "read"})
-        self.assertTrue(wf["concurrency"]["cancel-in-progress"])
+def _has_unittest_discover(scripts: str) -> bool:
+    for line in _non_comment_lines(scripts).splitlines():
+        if re.search(r"\bpython3?\s+-m\s+unittest\s+discover\b", line) and re.search(
+            r"(?:^|\s)-s\s+tests\b", line
+        ):
+            return True
+    return False
 
-        test_job = wf["jobs"]["test"]
-        self.assertEqual(
-            test_job["strategy"]["matrix"]["python-version"],
-            ["3.10", "3.11", "3.12", "3.13", "3.14"],
-        )
-        test_scripts = "\n".join(step.get("run", "") for step in test_job["steps"])
-        self.assertIn("python -m py_compile", test_scripts)
-        self.assertIn("python -m unittest discover -s tests", test_scripts)
 
-        lint_job = wf["jobs"]["lint"]
-        lint_scripts = "\n".join(step.get("run", "") for step in lint_job["steps"])
-        self.assertIn("ruff check .", lint_scripts)
-        self.assertIn("bash -n install.sh uninstall.sh", lint_scripts)
-        self.assertIn("shellcheck -S warning install.sh uninstall.sh", lint_scripts)
+def _has_lint_suite(scripts: str) -> bool:
+    cleaned = _non_comment_lines(scripts)
+    if re.search(r"\bmake\s+lint\b", cleaned):
+        return True
+    return (
+        bool(re.search(r"\bruff\s+check\b", cleaned))
+        and _runs_tool_on_shims(cleaned, r"\bbash\s+-n\b")
+        and _runs_tool_on_shims(cleaned, r"\bshellcheck\b")
+    )
 
+
+def _has_test_suite(scripts: str) -> bool:
+    cleaned = _non_comment_lines(scripts)
+    if re.search(r"\bmake\s+test\b", cleaned):
+        return True
+    return _has_py_compile(cleaned) and _has_unittest_discover(cleaned)
+
+
+def _snapshot_workspace(root: Path) -> dict[str, tuple[int, int, int, str | None]]:
+    snapshot: dict[str, tuple[int, int, int, str | None]] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SNAPSHOT_SKIP_DIRS)
+        current = Path(dirpath)
+        for name in (*dirnames, *sorted(filenames)):
+            path = current / name
+            rel = path.relative_to(root).as_posix()
+            st = os.lstat(path)
+            link_target = os.readlink(path) if stat.S_ISLNK(st.st_mode) else None
+            snapshot[rel] = (st.st_mode, st.st_size, st.st_mtime_ns, link_target)
+    return snapshot
+
+
+class TestRepoInvariants(unittest.TestCase):
     def test_deprecated_rpm_workflow_and_files_removed(self) -> None:
         self.assertFalse((WORKFLOWS_DIR / "check-updates.yml").exists())
         self.assertFalse((REPO_ROOT / ".github" / "scripts" / "update-checker.py").exists())
@@ -184,62 +200,264 @@ class TestWorkflowDefinitions(unittest.TestCase):
         self.assertTrue(mode & stat.S_IXUSR, f"{SMOKE_SCRIPT} must be executable")
 
 
-class TestReleaseChecksumRoundTrip(unittest.TestCase):
-    def test_sha256sums_matches_cli_and_install_sh(self) -> None:
-        expected_digest = hashlib.sha256(CLI_SCRIPT.read_bytes()).hexdigest()
+class TestWorkflowDefinitions(unittest.TestCase):
+    def test_release_workflow_structure_and_permissions(self) -> None:
+        wf = _load_workflow(RELEASE_WORKFLOW)
+        triggers = _workflow_triggers(wf)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            dist = Path(tmp) / "dist"
-            dist.mkdir()
-            staged_cli = dist / "antigravity-update"
-            shutil.copy2(CLI_SCRIPT, staged_cli)
-            os.chmod(staged_cli, 0o755)
+        tags = triggers.get("push", {}).get("tags", [])
+        self.assertIn("v*.*.*", tags)
 
-            gen = subprocess.run(
-                ["sha256sum", "antigravity-update"],
-                cwd=dist,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            checksums_file = dist / "SHA256SUMS"
-            checksums_file.write_text(gen.stdout, encoding="utf-8")
+        concurrency = wf.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        self.assertIn("release", str(concurrency.get("group", "")))
+        self.assertIs(concurrency.get("cancel-in-progress"), False)
 
-            strict_check = subprocess.run(
-                ["sha256sum", "-c", "--strict", "SHA256SUMS"],
-                cwd=dist,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(strict_check.returncode, 0, strict_check.stderr)
+        jobs = wf.get("jobs")
+        self.assertIsInstance(jobs, dict)
+        self.assertTrue(jobs)
 
-            parsed = cli.parse_sha256sums(gen.stdout, "antigravity-update")
-            self.assertEqual(parsed, expected_digest)
+        has_contents_write = False
+        all_steps: list[dict[str, Any]] = []
+        publish_matches: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
 
-            # Verify install.sh's exact grep pattern and sha256sum check pipeline.
-            install_text = INSTALL_SH.read_text(encoding="utf-8")
-            pattern = r"^[0-9a-fA-F]{64}[[:space:]]+\*?antigravity-update$"
-            self.assertIn(pattern, install_text)
+        for job_name, job in jobs.items():
+            perms = _effective_job_permissions(wf, job)
+            self.assertIsNotNone(perms, f"Job {job_name!r} lacks explicit permissions mapping")
+            assert perms is not None
+            for scope, level in perms.items():
+                self.assertIn(level, {"read", "write", "none"}, f"{job_name}: {scope}={level}")
+                if level == "write":
+                    self.assertEqual(
+                        scope,
+                        "contents",
+                        f"Unexpected write permission {scope!r} on release job {job_name!r}",
+                    )
+            if perms.get("contents") == "write":
+                has_contents_write = True
 
-            shell_verify = subprocess.run(
-                [
-                    "bash",
-                    "-euo",
-                    "pipefail",
-                    "-c",
-                    (
-                        f"line=\"$(grep -E '{pattern}' SHA256SUMS | head -n 1)\"; "
-                        'test -n "$line"; '
-                        'printf "%s\\n" "$line" | sha256sum -c --status -'
-                    ),
-                ],
-                cwd=dist,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(shell_verify.returncode, 0, shell_verify.stderr)
+            self.assertEqual(job.get("runs-on"), "ubuntu-latest", job_name)
+            timeout = job.get("timeout-minutes")
+            self.assertIsInstance(timeout, int, job_name)
+            self.assertNotIsInstance(timeout, bool, job_name)
+            self.assertGreater(timeout, 0, job_name)
+            self.assertLessEqual(timeout, 10, job_name)
+
+            steps = job.get("steps", [])
+            all_steps.extend(steps)
+            for step in steps:
+                if "gh release create" in (step.get("run") or ""):
+                    publish_matches.append((job_name, job, step))
+
+        self.assertTrue(has_contents_write, "At least one release job must have contents: write")
+        self.assertTrue(_uses_action(all_steps, "actions/checkout"))
+        self.assertTrue(_uses_action(all_steps, "actions/setup-python"))
+
+        all_runs = _non_comment_lines(
+            "\n".join(step["run"] for step in all_steps if isinstance(step.get("run"), str))
+        )
+        self.assertIn("VERSION", all_runs)
+        self.assertTrue(
+            "GITHUB_REF_NAME" in all_runs or "github.ref_name" in all_runs,
+            "Release workflow must validate the pushed git tag against VERSION",
+        )
+        self.assertTrue(
+            bool(re.search(r"\bmake\s+check\b", all_runs))
+            or (_has_lint_suite(all_runs) and _has_test_suite(all_runs)),
+            "Release workflow must run pre-release lint and test checks",
+        )
+        self.assertRegex(all_runs, r"\bsha256sum\s+antigravity-update\s*>\s*SHA256SUMS\b")
+        self.assertRegex(all_runs, r"\bsha256sum\s+-c\s+--strict\s+SHA256SUMS\b")
+
+        self.assertEqual(len(publish_matches), 1, "Expected a single gh release create step")
+        pub_job_name, pub_job, publish_step = publish_matches[0]
+        pub_perms = _effective_job_permissions(wf, pub_job)
+        assert pub_perms is not None
+        self.assertEqual(pub_perms.get("contents"), "write", pub_job_name)
+        pub_env = _effective_step_env(wf, pub_job, publish_step)
+        self.assertEqual(pub_env.get("GH_TOKEN"), "${{ secrets.GITHUB_TOKEN }}")
+        pub_run = publish_step["run"]
+        self.assertIn("--verify-tag", pub_run)
+        self.assertIn("dist/antigravity-update", pub_run)
+        self.assertIn("dist/SHA256SUMS", pub_run)
+
+    def test_upstream_smoke_test_workflow_structure_and_permissions(self) -> None:
+        wf = _load_workflow(SMOKE_WORKFLOW)
+        triggers = _workflow_triggers(wf)
+
+        schedule = triggers.get("schedule")
+        self.assertIsInstance(schedule, list)
+        self.assertTrue(
+            any(isinstance(entry, dict) and bool(entry.get("cron")) for entry in schedule),
+            "Upstream smoke test must define a cron schedule",
+        )
+        dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(dispatch_inputs["resolve_only"]["type"], "boolean")
+        self.assertIs(dispatch_inputs["resolve_only"]["default"], False)
+
+        concurrency = wf.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        self.assertIn("upstream-smoke-test", str(concurrency.get("group", "")))
+        self.assertIsInstance(concurrency.get("cancel-in-progress"), bool)
+
+        job = wf["jobs"]["smoke-test"]
+        self.assertEqual(_effective_job_permissions(wf, job), {"contents": "read"})
+        self.assertEqual(job.get("runs-on"), "ubuntu-latest")
+        timeout = job.get("timeout-minutes")
+        self.assertIsInstance(timeout, int)
+        self.assertNotIsInstance(timeout, bool)
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 15)
+
+        steps = job["steps"]
+        self.assertTrue(_uses_action(steps, "actions/checkout"))
+        smoke_steps = [
+            step
+            for step in steps
+            if ".github/scripts/upstream-smoke-test.py" in (step.get("run") or "")
+        ]
+        self.assertEqual(len(smoke_steps), 1)
+        smoke_step = smoke_steps[0]
+        smoke_env = _effective_step_env(wf, job, smoke_step)
+        self.assertEqual(smoke_env.get("RESOLVE_ONLY"), "${{ inputs.resolve_only }}")
+        self.assertIn("--resolve-only", smoke_step["run"])
+
+    def test_ci_workflow_runs_tests_and_lint(self) -> None:
+        wf = _load_workflow(CI_WORKFLOW)
+        triggers = _workflow_triggers(wf)
+
+        self.assertIn("push", triggers)
+        self.assertIn("pull_request", triggers)
+
+        concurrency = wf.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        cancel = concurrency.get("cancel-in-progress")
+        self.assertTrue(
+            cancel is True or (isinstance(cancel, str) and "pull_request" in cancel),
+            f"Unexpected CI concurrency cancel-in-progress: {cancel!r}",
+        )
+
+        jobs = wf["jobs"]
+        for job_name, job in jobs.items():
+            self.assertEqual(_effective_job_permissions(wf, job), {"contents": "read"}, job_name)
+            self.assertEqual(job.get("runs-on"), "ubuntu-latest", job_name)
+            timeout = job.get("timeout-minutes")
+            self.assertIsInstance(timeout, int, job_name)
+            self.assertNotIsInstance(timeout, bool, job_name)
+            self.assertGreater(timeout, 0, job_name)
+            self.assertLessEqual(timeout, 10, job_name)
+
+        test_job = jobs["test"]
+        python_versions = {str(v) for v in test_job["strategy"]["matrix"]["python-version"]}
+        self.assertTrue({"3.10", "3.11", "3.12", "3.13", "3.14"}.issubset(python_versions))
+        self.assertTrue(_uses_action(test_job["steps"], "actions/checkout"))
+        self.assertTrue(_uses_action(test_job["steps"], "actions/setup-python"))
+        test_scripts = "\n".join(
+            step["run"] for step in test_job["steps"] if isinstance(step.get("run"), str)
+        )
+        self.assertTrue(_has_test_suite(test_scripts), "CI test job must run test suite")
+
+        lint_job = jobs["lint"]
+        self.assertTrue(_uses_action(lint_job["steps"], "actions/checkout"))
+        self.assertTrue(_uses_action(lint_job["steps"], "actions/setup-python"))
+        lint_scripts = "\n".join(
+            step["run"] for step in lint_job["steps"] if isinstance(step.get("run"), str)
+        )
+        self.assertTrue(_has_lint_suite(lint_scripts), "CI lint job must run lint suite")
+
+
+class TestReleaseChecksumRoundTrip(ShimTestCase):
+    def _generate_sha256sums(self, dist: Path) -> str:
+        gen = subprocess.run(
+            ["sha256sum", "antigravity-update"],
+            cwd=dist,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        (dist / "SHA256SUMS").write_text(gen.stdout, encoding="utf-8")
+        strict_check = subprocess.run(
+            ["sha256sum", "-c", "--strict", "SHA256SUMS"],
+            cwd=dist,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(strict_check.returncode, 0, strict_check.stderr)
+        return gen.stdout
+
+    def _standalone_uninstall(self) -> Path:
+        standalone_dir = self.root / "standalone-uninstall"
+        standalone_dir.mkdir(exist_ok=True)
+        dest = standalone_dir / "uninstall.sh"
+        shutil.copy2(UNINSTALL_SH, dest)
+        return dest
+
+    def test_sha256sums_matches_cli_and_parser(self) -> None:
+        expected_digest = hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest()
+
+        dist = self.root / "dist-real"
+        dist.mkdir()
+        staged_cli = dist / "antigravity-update"
+        shutil.copy2(SCRIPT_PATH, staged_cli)
+        os.chmod(staged_cli, 0o755)
+
+        generated = self._generate_sha256sums(dist)
+        parsed = cli.parse_sha256sums(generated, "antigravity-update")
+        self.assertEqual(parsed, expected_digest)
+
+    def test_install_and_uninstall_shims_accept_generated_sha256sums(self) -> None:
+        dist = self.root / "dist-stub"
+        dist.mkdir()
+        write_stub_cli(dist / "antigravity-update", "release-roundtrip")
+        self._generate_sha256sums(dist)
+
+        env = {"ANTIGRAVITY_RELEASE_BASE_URL": dist.as_uri()}
+
+        res_install = self.run_shim(INSTALL_SH, ["--mode", "app", "-y"], env)
+        self.assertEqual(res_install.returncode, 0, res_install.stderr)
+        installed = self.home / ".local" / "bin" / "antigravity-update"
+        self.assertTrue(installed.is_file())
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+        recorded_install = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(recorded_install["tag"], "release-roundtrip")
+        self.assertEqual(recorded_install["argv"], ["install", "--mode", "app", "-y"])
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+        # Remove installed CLI so standalone uninstall.sh must download & verify SHA256SUMS.
+        installed.unlink()
+        self.record.unlink()
+
+        res_uninstall = self.run_shim(self._standalone_uninstall(), ["--app", "-y"], env)
+        self.assertEqual(res_uninstall.returncode, 0, res_uninstall.stderr)
+        recorded_uninstall = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(recorded_uninstall["tag"], "release-roundtrip")
+        self.assertEqual(recorded_uninstall["argv"], ["uninstall", "--app", "-y"])
+        self.assertFalse(installed.exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_install_and_uninstall_shims_reject_corrupted_sha256sums(self) -> None:
+        dist = self.root / "dist-corrupt"
+        dist.mkdir()
+        write_stub_cli(dist / "antigravity-update", "should-not-run")
+        generated = self._generate_sha256sums(dist)
+        flipped = "1" if generated[0] != "1" else "0"
+        (dist / "SHA256SUMS").write_text(flipped + generated[1:], encoding="utf-8")
+
+        env = {"ANTIGRAVITY_RELEASE_BASE_URL": dist.as_uri()}
+
+        res_install = self.run_shim(INSTALL_SH, ["--mode", "app", "-y"], env)
+        self.assertNotEqual(res_install.returncode, 0)
+        self.assertIn("SHA-256", res_install.stderr)
+        self.assertFalse(self.record.exists())
+        self.assertFalse((self.home / ".local" / "bin" / "antigravity-update").exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+        res_uninstall = self.run_shim(self._standalone_uninstall(), ["--app", "-y"], env)
+        self.assertNotEqual(res_uninstall.returncode, 0)
+        self.assertIn("SHA-256", res_uninstall.stderr)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
 
 
 class TestUpstreamSmokeTestScript(unittest.TestCase):
@@ -301,7 +519,7 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
             self.ide_arm64_url: self.ide_tarball,
         }
 
-        def fake_urlopen(req, timeout=30, context=None):
+        def fake_urlopen(req: Any, timeout: int = 30, context: Any = None) -> FakeResponse:
             url = req.full_url
             method = req.get_method()
             range_hdr = req.get_header("Range")
@@ -313,7 +531,7 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
                 )
 
             if url in json_routes:
-                return FakeHTTPResponse(json_routes[url], status=200)
+                return FakeResponse(json_routes[url], status=200)
 
             if url in tarball_routes:
                 data = tarball_routes[url]
@@ -322,18 +540,18 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
                         raise urllib.error.HTTPError(
                             url, 405, "Method Not Allowed", {}, io.BytesIO(b"")
                         )
-                    return FakeHTTPResponse(
+                    return FakeResponse(
                         b"",
                         status=200,
                         headers={"Content-Length": str(len(data))},
                     )
                 if method == "GET" and range_hdr == "bytes=0-0":
-                    return FakeHTTPResponse(
+                    return FakeResponse(
                         data[:1],
                         status=206,
                         headers={"Content-Length": "1"},
                     )
-                return FakeHTTPResponse(
+                return FakeResponse(
                     data,
                     status=200,
                     headers={"Content-Length": str(len(data))},
@@ -420,26 +638,14 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         self.assertIn("404", output)
 
     def test_read_only_workspace_guarantee(self) -> None:
-        before = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
+        before = _snapshot_workspace(REPO_ROOT)
 
         urlopen, _ = self._make_mock_urlopen()
         buf = io.StringIO()
         rc = smoke_test.main(["--variant", "all"], urlopen=urlopen, out=buf, cli=cli)
         self.assertEqual(rc, 0, buf.getvalue())
 
-        after = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
+        after = _snapshot_workspace(REPO_ROOT)
         self.assertEqual(before, after)
 
 

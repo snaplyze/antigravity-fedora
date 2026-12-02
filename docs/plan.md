@@ -1,6 +1,6 @@
 # План проекта
 
-Трекер: https://github.com/snaplyze/antigravity-fedora/issues; сверено 2026-12-02T12:22:58Z
+Трекер: https://github.com/snaplyze/antigravity-fedora/issues; сверено 2026-12-02T13:54:01Z
 
 ## Этапы и сводка
 
@@ -27,7 +27,7 @@
 | [`AUD-02`](#aud-02) | P1 | 1 | Данные / Архитектура | — | S | [#5](https://github.com/snaplyze/antigravity-fedora/issues/5) | OPEN | Гонка `FileLock` при `_cleanup_state_dir`, `FileLock` в `timer`/`config`/установке таймера |
 | [`AUD-04`](#aud-04) | P1 | 1 | Данные / Архитектура | — | M | [#7](https://github.com/snaplyze/antigravity-fedora/issues/7) | OPEN | Сверка версий IDE в пути `url`, без `execution_id` для IDE, `version_key`, контракт `update --mode` |
 | [`AUD-07`](#aud-07) | P1 | 1 | Безопасность / Доставка | — | M | [#10](https://github.com/snaplyze/antigravity-fedora/issues/10) | OPEN | HTTPS-only, 1 тег + 1 `curl` в `install.sh`/`uninstall.sh`, `mktemp`, `BASE_URL` и `--help` |
-| [`AUD-11`](#aud-11) | P2 | 1 | Тесты / Сборка | — | M | [#14](https://github.com/snaplyze/antigravity-fedora/issues/14) | OPEN | Семантика workflow, запрет тихого skip `PyYAML`, `tests/support.py`, изоляция среды и `git archive` |
+| [`AUD-11`](#aud-11) | P2 | 1 | Тесты / Сборка | — | M | [#14](https://github.com/snaplyze/antigravity-fedora/issues/14) | DONE | Семантика workflow, запрет тихого skip `PyYAML`, `tests/support.py`, изоляция среды и `git archive` |
 | [`AUD-03`](#aud-03) | P1 | 2 | Данные / Безопасность | `AUD-02` | M | [#6](https://github.com/snaplyze/antigravity-fedora/issues/6) | OPEN | Полный откат свопа/интеграции, `BaseException`, `O_EXCL`+`fchmod`+`fsync`, `SIGTERM`/`SIGHUP`, `stage-*` |
 | [`AUD-05`](#aud-05) | P1 | 2 | Данные / Архитектура | `AUD-02` | M | [#8](https://github.com/snaplyze/antigravity-fedora/issues/8) | OPEN | `--self` при втором варианте, teardown до `sudo`, реальный предикат установки, `--purge`, Atomic RPM |
 | [`AUD-06`](#aud-06) | P1 | 2 | Безопасность / Доставка | `AUD-11` | M | [#9](https://github.com/snaplyze/antigravity-fedora/issues/9) | OPEN | SHA-пины Actions, `--require-hashes`, draft-first `release.yml`, `install.sh` из релиза, Rulesets владельца |
@@ -143,7 +143,7 @@
   4. В `test_read_only_workspace_guarantee` снимать дерево файлов без обязательного `.git` (или `skipIf` без `.git`), передавать `out=io.StringIO()`, `env={}`, `is_tty=False` в `test_core_updater.py`, перенести `_tmp.cleanup` на `addCleanup`, а в `_ShimTestCase` фильтровать только `~/.local/bin` (или копировать системные бинарники во временный `PATH`).
   - *Риски:* проверить совместимость импортов `tests/` на Python `3.10–3.14` через `unittest discover -s tests -v`.
 - **Приёмка:** Работают все 4 способа запуска для каждого из 5 файлов; отсутствие `PyYAML` не даёт ложный `OK`; `unittest discover -s tests` проходит внутри `git archive` без `.git` и с чистым `stdout`.
-- **Запись:** `OPEN` | решение: — | проверка: — | далее: взять в волне 1 как блокер `AUD-06` | неудачи: нет.
+- **Запись:** `DONE` | решение: `tests/__init__.py`, `tests/support.py`, семантические проверки `TestWorkflowDefinitions`, `TestRepoInvariants`, безусловный `import yaml`, прогон обоих шимов в `TestReleaseChecksumRoundTrip`, pure-Python снимок без `.git`, изоляция `out`/`env`/`is_tty`/`PATH` (`sysbin`) и `addCleanup` | проверка: `make check` (`99` тестов, `0` Б stdout), все формы `unittest`, снимок без `.git`, отказ без `PyYAML` | далее: публикация и слияние PR | неудачи: нет.
 
 #### AUD-03
 Трекер: [#6](https://github.com/snaplyze/antigravity-fedora/issues/6) | Приоритет: P1 | Тип: данные / архитектура / безопасность | Зависимости: `AUD-02` | Оценка: M | Уверенность: высокая | Этап: Аудит 2026-12-02

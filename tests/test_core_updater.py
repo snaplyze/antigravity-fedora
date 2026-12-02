@@ -4,174 +4,39 @@ from __future__ import annotations
 
 import email.message
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 import stat
-import struct
-import sys
-import tarfile
-import tempfile
 import unittest
 import urllib.error
 import urllib.request
 import urllib.response
-from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "antigravity-update"
-
-_loader = importlib.machinery.SourceFileLoader("antigravity_update", str(SCRIPT_PATH))
-_spec = importlib.util.spec_from_loader("antigravity_update", _loader)
-assert _spec is not None
-cli = importlib.util.module_from_spec(_spec)
-sys.modules["antigravity_update"] = cli
-_loader.exec_module(cli)
-
-FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDRfake-png-payload"
-DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
-
-
-class FakeResponse:
-    def __init__(self, body: bytes, headers: dict[str, str] | None = None) -> None:
-        self._buf = io.BytesIO(body)
-        self.headers = {} if headers is None else dict(headers)
-
-    def read(self, size: int = -1) -> bytes:
-        return self._buf.read(size)
-
-    def __enter__(self) -> FakeResponse:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self._buf.close()
-
-
-def build_asar(files_tree: dict, payloads: bytes) -> bytes:
-    """Build a Chromium Pickle ASAR binary matching Electron's layout."""
-    json_bytes = json.dumps({"files": files_tree}).encode("utf-8")
-    pad = (4 - (len(json_bytes) % 4)) % 4
-    padded_json = json_bytes + (b"\x00" * pad)
-    header_payload_size = 4 + len(padded_json)
-    header_size = 4 + header_payload_size
-    prefix = struct.pack("<IIII", 4, header_size, header_payload_size, len(json_bytes))
-    return prefix + padded_json + payloads
-
-
-def build_hub_tarball(
-    *,
-    binary_name: str = "antigravity",
-    icon_bytes: bytes = FAKE_PNG,
-    nested_icon: bool = False,
-) -> bytes:
-    if nested_icon:
-        tree = {
-            "assets": {
-                "files": {
-                    "icon.png": {"size": len(icon_bytes), "offset": "0"},
-                }
-            }
-        }
-    else:
-        tree = {"icon.png": {"size": len(icon_bytes), "offset": "0"}}
-    asar_bytes = build_asar(tree, icon_bytes)
-
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        bin_data = b"#!/bin/sh\necho hub\n"
-        info = tarfile.TarInfo(f"Antigravity/{binary_name}")
-        info.size = len(bin_data)
-        info.mode = 0o644
-        tf.addfile(info, io.BytesIO(bin_data))
-
-        asar_info = tarfile.TarInfo("Antigravity/resources/app.asar")
-        asar_info.size = len(asar_bytes)
-        asar_info.mode = 0o644
-        tf.addfile(asar_info, io.BytesIO(asar_bytes))
-    return buf.getvalue()
-
-
-def build_ide_tarball(
-    *,
-    binary_name: str = "antigravity-ide",
-    icon_bytes: bytes = FAKE_PNG,
-) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        bin_data = b"#!/bin/sh\necho ide\n"
-        info = tarfile.TarInfo(f"Antigravity IDE/{binary_name}")
-        info.size = len(bin_data)
-        info.mode = 0o644
-        tf.addfile(info, io.BytesIO(bin_data))
-
-        icon_info = tarfile.TarInfo("Antigravity IDE/resources/app/resources/linux/code.png")
-        icon_info.size = len(icon_bytes)
-        icon_info.mode = 0o644
-        tf.addfile(icon_info, io.BytesIO(icon_bytes))
-    return buf.getvalue()
-
-
-def make_router(routes: dict[str, tuple[bytes, dict[str, str] | None]]):
-    seen_urls: list[str] = []
-
-    def fake_urlopen(req, timeout=30, context=None):
-        url = req.full_url if hasattr(req, "full_url") else str(req)
-        seen_urls.append(url)
-        if url not in routes:
-            raise AssertionError(f"Unexpected URL requested: {url}")
-        body, headers = routes[url]
-        return FakeResponse(body, headers)
-
-    return fake_urlopen, seen_urls
-
-
-class BaseUpdaterTestCase(unittest.TestCase):
-    isolate_rpm = True
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.home = self.root / "home"
-        self.home.mkdir()
-        self.proc_root = self.root / "proc"
-        self.proc_root.mkdir()
-        self.sys_apps = self.root / "sys_apps"
-        self.sys_apps.mkdir()
-        self.opt_dir = self.root / "opt"
-        self.opt_dir.mkdir()
-        self.sys_bin = self.root / "sys_bin"
-        self.sys_bin.mkdir()
-        self.sys_pixmaps = self.root / "sys_pixmaps"
-        self.sys_pixmaps.mkdir()
-        self.legacy_v1_dir = self.root / "legacy_v1"
-        self.ostree_booted = self.root / "ostree-booted"
-        self.nm_online = self.root / "nm-online"
-        self.paths = cli.Paths(
-            home=self.home,
-            xdg_data_home=self.home / ".local" / "share",
-            xdg_state_home=self.home / ".local" / "state",
-            xdg_config_home=self.home / ".config",
-            proc_root=self.proc_root,
-            system_applications_dir=self.sys_apps,
-            opt_dir=self.opt_dir,
-            system_bin_dir=self.sys_bin,
-            system_pixmaps_dir=self.sys_pixmaps,
-            legacy_v1_dir=self.legacy_v1_dir,
-            ostree_booted_path=self.ostree_booted,
-            nm_online_path=self.nm_online,
-        )
-        self.ok_disk = lambda _p: DiskUsage(10**10, 10**9, 2 * 10**9)
-        if self.isolate_rpm:
-            rpm_patch = mock.patch.object(cli, "detect_installed_rpm", return_value=None)
-            rpm_patch.start()
-            self.addCleanup(rpm_patch.stop)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
+if __package__:
+    from .support import (
+        FAKE_PNG,
+        BaseUpdaterTestCase,
+        DiskUsage,
+        build_asar,
+        build_hub_tarball,
+        build_ide_tarball,
+        cli,
+        make_router,
+    )
+else:
+    from support import (
+        FAKE_PNG,
+        BaseUpdaterTestCase,
+        DiskUsage,
+        build_asar,
+        build_hub_tarball,
+        build_ide_tarball,
+        cli,
+        make_router,
+    )
 
 
 class TestUpstreamResolution(BaseUpdaterTestCase):
@@ -274,6 +139,7 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
             machine="x86_64",
             urlopen=urlopen,
             disk_usage=self.ok_disk,
+            env={},
             out=out,
             is_tty=False,
         )
@@ -288,6 +154,7 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
                 machine="x86_64",
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
+                env={},
                 out=out,
                 is_tty=False,
             )
@@ -309,7 +176,14 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         )
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
-                "app", self.paths, machine="x86_64", urlopen=urlopen, disk_usage=self.ok_disk
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
@@ -322,7 +196,14 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         )
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
-                "app", self.paths, machine="x86_64", urlopen=urlopen, disk_usage=self.ok_disk
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
@@ -336,7 +217,14 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         )
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
-                "app", self.paths, machine="x86_64", urlopen=urlopen, disk_usage=self.ok_disk
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
 
@@ -373,7 +261,14 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         )
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
-                "ide", self.paths, machine="x86_64", urlopen=urlopen_bad, disk_usage=self.ok_disk
+                "ide",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_bad,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         self.assertEqual(self.paths.current_link("ide").resolve(), v1.resolve())
         self.assertEqual(list(self.paths.staging_dir("ide").iterdir()), [])
@@ -389,7 +284,14 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         )
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             rc = cli.install_or_update_variant(
-                "ide", self.paths, machine="x86_64", urlopen=urlopen_good, disk_usage=self.ok_disk
+                "ide",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_good,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         self.assertEqual(rc, 0)
         self.assertEqual(
@@ -408,7 +310,14 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
         low_disk = lambda _p: DiskUsage(10**9, 9 * 10**8, 100 * 1024 * 1024)
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
-                "app", self.paths, machine="x86_64", urlopen=urlopen, disk_usage=low_disk
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=low_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         self.assertNotIn(dl_url, seen)
 
@@ -433,7 +342,14 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             cli, "_refresh_desktop_caches"
         ):
             cli.install_or_update_variant(
-                "app", self.paths, machine="x86_64", urlopen=urlopen, disk_usage=self.ok_disk
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         self.assertEqual(len(observed_dirs), 1)
         self.assertEqual(observed_dirs[0].parent, self.paths.staging_dir("app"))
@@ -499,7 +415,14 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         )
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             cli.install_or_update_variant(
-                "app", self.paths, machine="x86_64", urlopen=urlopen1, disk_usage=self.ok_disk
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen1,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
 
         v1_dir = self.paths.versions_dir("app") / "2.35.0"
@@ -521,7 +444,14 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         )
         with self.assertRaises(cli.UpdaterError):
             cli.install_or_update_variant(
-                "app", self.paths, machine="x86_64", urlopen=urlopen_bad, disk_usage=self.ok_disk
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen_bad,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         self.assertEqual(self.paths.current_link("app").resolve(), v1_dir.resolve())
 
@@ -535,7 +465,14 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         )
         with mock.patch.object(cli, "_refresh_desktop_caches"):
             cli.install_or_update_variant(
-                "app", self.paths, machine="x86_64", urlopen=urlopen2, disk_usage=self.ok_disk
+                "app",
+                self.paths,
+                machine="x86_64",
+                urlopen=urlopen2,
+                disk_usage=self.ok_disk,
+                env={},
+                is_tty=False,
+                out=io.StringIO(),
             )
         v2_dir = self.paths.versions_dir("app") / "2.36.0"
         self.assertEqual(self.paths.current_link("app").resolve(), v2_dir.resolve())
@@ -588,6 +525,7 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
             machine="x86_64",
             urlopen=urlopen,
             disk_usage=self.ok_disk,
+            env={},
             is_tty=False,
             out=io.StringIO(),
         )
@@ -602,6 +540,7 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
             machine="x86_64",
             urlopen=urlopen,
             disk_usage=self.ok_disk,
+            env={},
             is_tty=True,
             out=io.StringIO(),
         )
@@ -615,6 +554,7 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
             machine="x86_64",
             urlopen=urlopen,
             disk_usage=self.ok_disk,
+            env={},
             is_tty=True,
             input_fn=lambda _p: "n",
             out=io.StringIO(),
@@ -632,6 +572,7 @@ class TestRunningProcessDetection(BaseUpdaterTestCase):
                 machine="x86_64",
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
+                env={},
                 is_tty=True,
                 input_fn=lambda _p: "y",
                 out=io.StringIO(),
@@ -821,6 +762,7 @@ class TestSelfUpdate(BaseUpdaterTestCase):
                 target_script=target,
                 env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
                 urlopen=urlopen,
+                out=io.StringIO(),
             )
         self.assertEqual(target.read_bytes(), original)
 
@@ -836,6 +778,7 @@ class TestSelfUpdate(BaseUpdaterTestCase):
                 target_script=target,
                 env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
                 urlopen=urlopen,
+                out=io.StringIO(),
             )
 
         # 3. Non-UTF-8 SHA256SUMS
@@ -850,6 +793,7 @@ class TestSelfUpdate(BaseUpdaterTestCase):
                 target_script=target,
                 env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
                 urlopen=urlopen,
+                out=io.StringIO(),
             )
         self.assertEqual(target.read_bytes(), original)
 
@@ -868,6 +812,7 @@ class TestSelfUpdate(BaseUpdaterTestCase):
                 target_script=target,
                 env={"ANTIGRAVITY_RELEASE_API_URL": api_url},
                 urlopen=urlopen,
+                out=io.StringIO(),
             )
         self.assertEqual(target.read_bytes(), original)
         leftover_tmps = [p for p in target.parent.iterdir() if p.name.endswith(".tmp")]
@@ -909,7 +854,14 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
     def test_agent_alias_user_flag_dry_run_and_non_tty_error(self) -> None:
         # Non-TTY install without --mode exits non-zero
         err = io.StringIO()
-        rc_err = cli.main(["install"], paths=self.paths, is_tty=False, err=err)
+        rc_err = cli.main(
+            ["install"],
+            paths=self.paths,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+            err=err,
+        )
         self.assertEqual(rc_err, 1)
         self.assertIn("--mode is required", err.getvalue())
 
@@ -922,8 +874,10 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
             paths=self.paths,
             machine="x86_64",
             urlopen=urlopen,
+            env={},
             is_tty=False,
             out=out,
+            err=io.StringIO(),
         )
         self.assertEqual(rc, 0)
         self.assertIn("[dry-run]", out.getvalue())
@@ -962,7 +916,10 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
             paths=self.paths,
             machine="x86_64",
             urlopen=urlopen,
+            env={},
+            is_tty=False,
             out=json_out,
+            err=io.StringIO(),
         )
         self.assertEqual(rc_json, 0)
         payload = json.loads(json_out.getvalue())
@@ -997,7 +954,10 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
             paths=self.paths,
             machine="x86_64",
             urlopen=urlopen,
+            env={},
+            is_tty=False,
             out=human_out,
+            err=io.StringIO(),
         )
         self.assertEqual(rc_human, 0)
         text = human_out.getvalue()
@@ -1011,7 +971,14 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         os.symlink(str(ver_dir / "antigravity"), pdir / "exe")
 
         out = io.StringIO()
-        rc = cli.main(["status"], paths=self.paths, out=out)
+        rc = cli.main(
+            ["status"],
+            paths=self.paths,
+            env={},
+            is_tty=False,
+            out=out,
+            err=io.StringIO(),
+        )
         self.assertEqual(rc, 0)
         text = out.getvalue()
         self.assertIn(f"antigravity-update {cli.VERSION}", text)
@@ -1032,8 +999,10 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
             machine="x86_64",
             urlopen=urlopen_empty,
             disk_usage=self.ok_disk,
+            env={},
             is_tty=False,
             out=out_empty,
+            err=io.StringIO(),
         )
         self.assertEqual(rc_empty, 0)
         self.assertIn("No Antigravity variants are currently installed.", out_empty.getvalue())
@@ -1057,8 +1026,10 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
                 machine="x86_64",
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
+                env={},
                 is_tty=False,
                 out=io.StringIO(),
+                err=io.StringIO(),
             )
         self.assertEqual(rc_upgrade, 0)
         self.assertEqual(cli.get_installed_version("app", self.paths)[0], "2.36.0")

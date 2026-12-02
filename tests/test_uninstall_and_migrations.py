@@ -5,22 +5,28 @@ from __future__ import annotations
 import io
 import json
 import os
-import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_core_updater import (
-    FAKE_PNG,
-    BaseUpdaterTestCase,
-    build_hub_tarball,
-    cli,
-    make_router,
-)
-
-
-def _fake_completed(cmd: list[str], returncode: int = 0, stdout: str = "", stderr: str = ""):
-    return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
+if __package__:
+    from .support import (
+        FAKE_PNG,
+        BaseUpdaterTestCase,
+        build_hub_tarball,
+        cli,
+        fake_completed,
+        make_router,
+    )
+else:
+    from support import (
+        FAKE_PNG,
+        BaseUpdaterTestCase,
+        build_hub_tarball,
+        cli,
+        fake_completed,
+        make_router,
+    )
 
 
 class BaseMigrationTestCase(BaseUpdaterTestCase):
@@ -65,7 +71,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
 
         def fake_run(cmd, **_kwargs):
             recorded.append(list(cmd))
-            return _fake_completed(cmd, 0)
+            return fake_completed(cmd, 0)
 
         # --agent removes only app
         with mock.patch.object(cli, "_refresh_desktop_caches"):
@@ -177,7 +183,14 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
 
     def test_non_tty_without_flag_errors_and_empty_uninstall_succeeds(self) -> None:
         err = io.StringIO()
-        rc_err = cli.main(["uninstall"], paths=self.paths, is_tty=False, err=err)
+        rc_err = cli.main(
+            ["uninstall"],
+            paths=self.paths,
+            env={},
+            is_tty=False,
+            out=io.StringIO(),
+            err=err,
+        )
         self.assertEqual(rc_err, 1)
         self.assertIn("--app/--agent", err.getvalue())
 
@@ -187,7 +200,7 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
             ["uninstall", "--both"],
             paths=self.paths,
             is_tty=False,
-            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or _fake_completed(cmd, 0),
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             out=out,
         )
         self.assertEqual(rc_empty, 0)
@@ -239,7 +252,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
                 ["uninstall", "--app", "--user"],
                 paths=self.paths,
                 is_tty=True,
-                run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or _fake_completed(cmd, 0),
+                run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
                 out=out,
             )
         self.assertEqual(rc, 0)
@@ -281,7 +294,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
                 ["uninstall", "--app", *extra_flags],
                 paths=self.paths,
                 is_tty=False,
-                run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or _fake_completed(cmd, 0),
+                run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
                 out=out,
             )
             self.assertEqual(rc, 0)
@@ -300,7 +313,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
             paths=self.paths,
             is_tty=True,
             input_fn=lambda _p: "n",
-            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or _fake_completed(cmd, 0),
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             out=io.StringIO(),
         )
         self.assertEqual(rc_no, 0)
@@ -312,7 +325,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
             paths=self.paths,
             is_tty=True,
             input_fn=lambda _p: "y",
-            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or _fake_completed(cmd, 0),
+            run_cmd=lambda cmd, **_kw: recorded.append(list(cmd)) or fake_completed(cmd, 0),
             out=io.StringIO(),
         )
         self.assertEqual(rc_yes, 0)
@@ -327,7 +340,7 @@ class TestSudoSafetyAndLegacyPreservation(BaseMigrationTestCase):
             ["uninstall", "--app", "-y"],
             paths=self.paths,
             is_tty=True,
-            run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
             out=io.StringIO(),
             err=err,
         )
@@ -474,8 +487,8 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
         def fake_run_non_tty(cmd, **_kw):
             recorded.append(list(cmd))
             if cmd[0] == "rpm":
-                return _fake_completed(cmd, 1)
-            return _fake_completed(cmd, 0)
+                return fake_completed(cmd, 1)
+            return fake_completed(cmd, 0)
 
         # Non-TTY completes install and prints sudo command without running sudo
         out = io.StringIO()
@@ -486,6 +499,7 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
                 machine="x86_64",
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
+                env={},
                 is_tty=False,
                 run_cmd=fake_run_non_tty,
                 out=out,
@@ -503,9 +517,9 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
 
         def fake_run_sudo_fail(cmd, **_kw):
             if cmd[0] == "rpm":
-                return _fake_completed(cmd, 1)
+                return fake_completed(cmd, 1)
             sudo_calls.append(list(cmd))
-            return _fake_completed(cmd, 1)
+            return fake_completed(cmd, 1)
 
         out_fail = io.StringIO()
         with mock.patch.object(cli, "_refresh_desktop_caches"):
@@ -516,6 +530,7 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
                 machine="x86_64",
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
+                env={},
                 is_tty=True,
                 input_fn=lambda _p: "y",
                 run_cmd=fake_run_sudo_fail,
@@ -533,7 +548,7 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
 
         def fake_run(cmd, **_kw):
             recorded.append(list(cmd))
-            return _fake_completed(cmd, 1)
+            return fake_completed(cmd, 1)
 
         out = io.StringIO()
         rc = cli.install_or_update_variant(
@@ -543,6 +558,7 @@ class TestOptMigrationDuringInstall(BaseMigrationTestCase):
             machine="x86_64",
             urlopen=urlopen,
             disk_usage=self.ok_disk,
+            env={},
             is_tty=True,
             run_cmd=fake_run,
             out=out,
@@ -560,7 +576,7 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
         detected = cli.report_legacy_rpm(
             "app",
             self.paths,
-            run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 0, stdout="antigravity2-2.0\n"),
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 0, stdout="antigravity2-2.0\n"),
             out=out_trad,
         )
         self.assertTrue(detected)
@@ -572,7 +588,7 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
         detected_ide = cli.report_legacy_rpm(
             "ide",
             self.paths,
-            run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 0, stdout="antigravity2-ide-2.0\n"),
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 0, stdout="antigravity2-ide-2.0\n"),
             out=out_atomic,
         )
         self.assertTrue(detected_ide)
@@ -584,7 +600,7 @@ class TestRPMAndOSDetection(BaseMigrationTestCase):
             cli.report_legacy_rpm(
                 "app",
                 self.paths,
-                run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
                 out=out_none,
             )
         )
@@ -626,7 +642,9 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
             machine="x86_64",
             urlopen=urlopen,
             disk_usage=self.ok_disk,
-            run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+            env={},
+            is_tty=False,
+            run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
             out=io.StringIO(),
         )
         self.assertEqual(rc_dry, 0)
@@ -641,7 +659,9 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
                 machine="x86_64",
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
-                run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+                env={},
+                is_tty=False,
+                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
                 out=io.StringIO(),
             )
         self.assertEqual(rc, 0)
@@ -675,7 +695,9 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
                 machine="x86_64",
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
-                run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+                env={},
+                is_tty=False,
+                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
                 out=io.StringIO(),
             )
         self.assertEqual(rc, 0)
@@ -736,7 +758,9 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
                 machine="x86_64",
                 urlopen=urlopen,
                 disk_usage=self.ok_disk,
-                run_cmd=lambda cmd, **_kw: _fake_completed(cmd, 1),
+                env={},
+                is_tty=False,
+                run_cmd=lambda cmd, **_kw: fake_completed(cmd, 1),
                 out=io.StringIO(),
             )
         self.assertEqual(rc, 0)
