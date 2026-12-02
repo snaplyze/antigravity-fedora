@@ -46,7 +46,7 @@ jobs:
           if [[ "${RESOLVE_ONLY}" == "true" ]]; then
             args+=(--resolve-only)
           fi
-          python .github/scripts/upstream-smoke-test.py "${args[@]}" 2>&1 | tee "${RUNNER_TEMP}/smoke-output.txt"
+          python -u .github/scripts/upstream-smoke-test.py "${args[@]}" 2>&1 | tee "${RUNNER_TEMP}/smoke-output.txt"
 
       - name: Publish step summary
         if: always()
@@ -68,6 +68,7 @@ jobs:
             if [[ -s "${RUNNER_TEMP}/smoke-output.txt" ]]; then
               echo '~~~~text'
               cat "${RUNNER_TEMP}/smoke-output.txt"
+              printf '\n'
               echo '~~~~'
             else
               echo "_No output captured._"

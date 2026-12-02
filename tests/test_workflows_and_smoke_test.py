@@ -420,7 +420,9 @@ class TestRepoInvariants(unittest.TestCase):
 
 class TestWorkflowDefinitions(unittest.TestCase):
     def test_all_workflows_enforce_supply_chain_hardening(self) -> None:
-        actual_workflows = tuple(sorted(WORKFLOWS_DIR.glob("*.yml")))
+        actual_workflows = tuple(
+            sorted((*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.yaml")))
+        )
         self.assertEqual(set(actual_workflows), set(ALL_WORKFLOWS))
 
         for wf_path in ALL_WORKFLOWS:
@@ -785,7 +787,8 @@ class TestWorkflowDefinitions(unittest.TestCase):
         self.assertTrue(_uses_action(steps, "actions/checkout"))
         init_steps = _steps_using_action(steps, "github/codeql-action/init")
         self.assertEqual(len(init_steps), 1)
-        self.assertTrue(_uses_action(steps, "github/codeql-action/analyze"))
+        analyze_steps = _steps_using_action(steps, "github/codeql-action/analyze")
+        self.assertEqual(len(analyze_steps), 1)
 
         matrix_langs = {
             str(lang)
@@ -795,6 +798,13 @@ class TestWorkflowDefinitions(unittest.TestCase):
         if matrix_langs:
             self.assertTrue({"python", "actions"}.issubset(matrix_langs))
             self.assertIn("matrix.language", init_langs)
+            if len(matrix_langs) > 1:
+                analyze_category = str((analyze_steps[0].get("with") or {}).get("category", ""))
+                self.assertIn(
+                    "matrix.language",
+                    analyze_category,
+                    "Multi-language CodeQL matrix must set a distinct SARIF category per language",
+                )
         else:
             self.assertIn("python", init_langs)
             self.assertIn("actions", init_langs)
