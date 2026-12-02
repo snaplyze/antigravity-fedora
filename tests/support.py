@@ -283,6 +283,8 @@ class ShimTestCase(unittest.TestCase):
         self.tmpdir = self.root / "tmp"
         self.tmpdir.mkdir()
         self.record = self.root / "record.json"
+        self.mock_bin = self.root / "mock-bin"
+        self.curl_log = self.root / "curl-calls.jsonl"
         self.sysbin = self.root / "sysbin"
         self.sysbin.mkdir()
         for cmd in SHIM_SYSTEM_COMMANDS:
@@ -293,16 +295,146 @@ class ShimTestCase(unittest.TestCase):
                 raise RuntimeError(f"Required system command not found in PATH: {cmd}")
             (self.sysbin / cmd).symlink_to(os.path.abspath(resolved))
 
+    def install_mock_curl(
+        self,
+        release_dir: Path | None,
+        *,
+        latest_url: str = "https://github.com/snaplyze/antigravity-fedora/releases/tag/v1.2.3",
+        fail_latest: bool = False,
+    ) -> Path:
+        """Install an offline mock `curl` into `self.mock_bin` (prepended to PATH)."""
+        self.mock_bin.mkdir(exist_ok=True)
+        if self.curl_log.exists():
+            self.curl_log.unlink()
+
+        release_dir_str = None if release_dir is None else str(release_dir.resolve())
+        mock_curl_path = self.mock_bin / "curl"
+        script = f"""#!{sys.executable}
+import json
+import sys
+import urllib.parse
+from pathlib import Path
+
+LOG_PATH = Path({str(self.curl_log)!r})
+RELEASE_DIR = {release_dir_str!r}
+LATEST_URL = {latest_url!r}
+FAIL_LATEST = {fail_latest!r}
+
+argv = sys.argv[1:]
+outputs = []
+urls = []
+write_out = None
+after_sep = False
+i = 0
+while i < len(argv):
+    tok = argv[i]
+    if after_sep:
+        urls.append(tok)
+    elif tok == "--":
+        after_sep = True
+    elif tok in ("-o", "--output"):
+        i += 1
+        if i >= len(argv):
+            sys.stderr.write("mock curl: missing argument for -o\\n")
+            sys.exit(2)
+        outputs.append(argv[i])
+    elif tok.startswith("--output="):
+        outputs.append(tok.split("=", 1)[1])
+    elif tok in ("-w", "--write-out"):
+        i += 1
+        if i >= len(argv):
+            sys.stderr.write("mock curl: missing argument for -w\\n")
+            sys.exit(2)
+        write_out = argv[i]
+    elif tok.startswith("--write-out="):
+        write_out = tok.split("=", 1)[1]
+    elif tok in ("--proto", "--proto-redir", "--connect-timeout", "--max-time", "--max-filesize"):
+        i += 1
+        if i >= len(argv):
+            sys.stderr.write(f"mock curl: missing argument for {{tok}}\\n")
+            sys.exit(2)
+    elif tok.startswith("-"):
+        pass
+    else:
+        sys.stderr.write(f"mock curl: positional URL before '--' rejected: {{tok}}\\n")
+        sys.exit(2)
+    i += 1
+
+with LOG_PATH.open("a", encoding="utf-8") as fh:
+    fh.write(
+        json.dumps(
+            {{"argv": argv, "outputs": outputs, "urls": urls, "write_out": write_out}}
+        )
+        + "\\n"
+    )
+
+if not urls:
+    sys.stderr.write("mock curl: no URLs provided\\n")
+    sys.exit(2)
+
+for url in urls:
+    if not url.startswith("https://") or any(ch.isspace() for ch in url):
+        sys.stderr.write(f"mock curl: non-https URL rejected: {{url}}\\n")
+        sys.exit(1)
+
+if write_out == "%{{url_effective}}":
+    if FAIL_LATEST:
+        sys.stderr.write("mock curl: simulated latest resolution failure\\n")
+        sys.exit(22)
+    if len(urls) != 1 or outputs != ["/dev/null"]:
+        sys.stderr.write(
+            f"mock curl: unexpected resolve invocation: urls={{urls!r}} outputs={{outputs!r}}\\n"
+        )
+        sys.exit(2)
+    sys.stdout.write(LATEST_URL)
+    sys.exit(0)
+
+if len(outputs) != len(urls):
+    sys.stderr.write(
+        f"mock curl: output/url count mismatch: {{len(outputs)}} vs {{len(urls)}}\\n"
+    )
+    sys.exit(2)
+
+if RELEASE_DIR is None:
+    sys.stderr.write("mock curl: no release_dir configured\\n")
+    sys.exit(22)
+
+release_root = Path(RELEASE_DIR)
+for url, out_path in zip(urls, outputs):
+    name = Path(urllib.parse.urlsplit(url).path).name
+    src = release_root / name
+    if not src.is_file():
+        sys.stderr.write(f"mock curl: missing release asset {{name!r}} for {{url}}\\n")
+        sys.exit(22)
+    if out_path != "/dev/null":
+        Path(out_path).write_bytes(src.read_bytes())
+"""
+        mock_curl_path.write_text(script, encoding="utf-8")
+        mock_curl_path.chmod(0o755)
+        return mock_curl_path
+
+    def read_curl_calls(self) -> list[dict[str, Any]]:
+        if not self.curl_log.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.curl_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
     def run_shim(
         self,
         script: Path,
         args: list[str],
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        path_entries = [str(self.sysbin)]
+        if self.mock_bin.is_dir():
+            path_entries.insert(0, str(self.mock_bin))
         env = {
             "HOME": str(self.home),
             "TMPDIR": str(self.tmpdir),
-            "PATH": str(self.sysbin),
+            "PATH": os.pathsep.join(path_entries),
             "STUB_RECORD_PATH": str(self.record),
         }
         if extra_env:

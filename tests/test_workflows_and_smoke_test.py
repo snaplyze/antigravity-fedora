@@ -572,8 +572,9 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
         dist.mkdir()
         write_stub_cli(dist / "antigravity-update", "release-roundtrip")
         self._generate_sha256sums(dist)
+        self.install_mock_curl(dist)
 
-        env = {"ANTIGRAVITY_RELEASE_BASE_URL": dist.as_uri()}
+        env = {"ANTIGRAVITY_RELEASE_BASE_URL": "https://releases.example.test/v1.2.3"}
 
         res_install = self.run_shim(INSTALL_SH, ["--mode", "app", "-y"], env)
         self.assertEqual(res_install.returncode, 0, res_install.stderr)
@@ -584,8 +585,9 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
         self.assertEqual(recorded_install["tag"], "release-roundtrip")
         self.assertEqual(recorded_install["argv"], ["install", "--mode", "app", "-y"])
         self.assertEqual(list(self.tmpdir.iterdir()), [])
+        self.assertEqual(len(self.read_curl_calls()), 1)
 
-        # Remove installed CLI so standalone uninstall.sh must download & verify SHA256SUMS.
+        # Remove installed CLI so standalone uninstall.sh proves it does not persist a binary.
         installed.unlink()
         self.record.unlink()
 
@@ -596,6 +598,7 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
         self.assertEqual(recorded_uninstall["argv"], ["uninstall", "--app", "-y"])
         self.assertFalse(installed.exists())
         self.assertEqual(list(self.tmpdir.iterdir()), [])
+        self.assertEqual(len(self.read_curl_calls()), 2)
 
     def test_install_and_uninstall_shims_reject_corrupted_sha256sums(self) -> None:
         dist = self.root / "dist-corrupt"
@@ -604,8 +607,9 @@ class TestReleaseChecksumRoundTrip(ShimTestCase):
         generated = self._generate_sha256sums(dist)
         flipped = "1" if generated[0] != "1" else "0"
         (dist / "SHA256SUMS").write_text(flipped + generated[1:], encoding="utf-8")
+        self.install_mock_curl(dist)
 
-        env = {"ANTIGRAVITY_RELEASE_BASE_URL": dist.as_uri()}
+        env = {"ANTIGRAVITY_RELEASE_BASE_URL": "https://releases.example.test/v1.2.3"}
 
         res_install = self.run_shim(INSTALL_SH, ["--mode", "app", "-y"], env)
         self.assertNotEqual(res_install.returncode, 0)
