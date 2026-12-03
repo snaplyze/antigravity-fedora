@@ -226,7 +226,7 @@ def hub_routes(
     headers: dict[str, str] | None = None,
     arch: str = "linux-x64",
 ) -> tuple[dict[str, tuple[bytes, dict[str, str] | None]], str]:
-    """Build offline mock routes for Antigravity 2.0 (app) metadata and tarball."""
+    """Build offline mock routes for Antigravity (app) metadata and tarball."""
     rel_json = json.dumps({"version": version, "execution_id": exec_id}).encode("utf-8")
     dl_url = f"{cli.HUB_DOWNLOAD_BASE}/{version}-{exec_id}/{arch}/Antigravity.tar.gz"
     routes: dict[str, tuple[bytes, dict[str, str] | None]] = {

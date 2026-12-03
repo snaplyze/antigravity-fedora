@@ -5,7 +5,7 @@ usage() {
     cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Install Antigravity 2.0 or Antigravity IDE into ~/.local.
+Install Antigravity or Antigravity IDE into ~/.local.
 
 Options:
   --mode <app|ide|agent>  App to install (prompted if omitted)

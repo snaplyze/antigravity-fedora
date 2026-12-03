@@ -43,7 +43,7 @@ updates, migration, and uninstall.
 
 The two variants are:
 
-- `app`: Antigravity 2.0, launcher `antigravity`.
+- `app`: Antigravity, launcher `antigravity`.
 - `ide`: Antigravity IDE, launcher `antigravity-ide`.
 
 `agent` is accepted as an alias for `app`.

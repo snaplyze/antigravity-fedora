@@ -2,7 +2,7 @@
 
 ## Сведения о проекте
 
-- **Назначение и пользователи:** Неофициальный user-local установщик и автообновлятор **Antigravity 2.0** (`app`, алиас `agent`) и **Antigravity IDE** (`ide`) для пользователей Fedora (Workstation и Atomic — Silverblue/Kinoite), устанавливающий приложения и лаунчеры в `~/.local` без `sudo`, RPM и `rpm-ostree`.
+- **Назначение и пользователи:** Неофициальный user-local установщик и автообновлятор **Antigravity** (`app`, алиас `agent`) и **Antigravity IDE** (`ide`) для пользователей Fedora (Workstation и Atomic — Silverblue/Kinoite), устанавливающий приложения и лаунчеры в `~/.local` без `sudo`, RPM и `rpm-ostree`.
 - **Быстрый узкий сигнал:**
   - один тестовый модуль: `python3 -m unittest tests.test_core_updater -v` или `python3 -m unittest discover -s tests -p test_core_updater.py -v` (работает для всех 5 модулей: `test_core_updater.py`, `test_day2_ux.py`, `test_shims_and_transition.py`, `test_uninstall_and_migrations.py`, `test_workflows_and_smoke_test.py`);
   - линтеры и проверка shell-скриптов: `make lint` (`py_compile`, `ruff check .` включая `antigravity-update`, `shellcheck -S info install.sh uninstall.sh`, `bash -n install.sh uninstall.sh`);

@@ -3858,8 +3858,9 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         )
         self.assertEqual(rc_human, 0)
         text = human_out.getvalue()
-        self.assertIn("Antigravity 2.0: installed=2.36.0, latest=2.36.0 (up to date)", text)
+        self.assertIn("Antigravity: installed=2.36.0, latest=2.36.0 (up to date)", text)
         self.assertIn("Antigravity IDE: installed=not installed, latest=2.9.0 (update available)", text)
+        self.assertNotIn(" ".join(("Antigravity", "2.0")), text)
 
     def test_main_status_reports_variants_pids_and_timer_state(self) -> None:
         self._seed_installed_variant("app", "2.36.0")
@@ -3878,9 +3879,10 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         text = out.getvalue()
         self.assertIn(f"antigravity-update {cli.VERSION}", text)
         self.assertIn(
-            f"Antigravity 2.0 (app): 2.36.0 at {self.paths.current_link('app')} (running PIDs: 4242)",
+            f"Antigravity (app): 2.36.0 at {self.paths.current_link('app')} (running PIDs: 4242)",
             text,
         )
+        self.assertNotIn(" ".join(("Antigravity", "2.0")), text)
         self.assertIn("Antigravity IDE (ide): not installed (running PIDs: none)", text)
         self.assertIn("Auto-update: disabled", text)
         self.assertIn("Background timer: not installed", text)
@@ -4096,6 +4098,14 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         self.assertEqual(launch_args.mode, "ide")
 
     def test_public_subcommand_help_documents_flags_and_consistent_naming(self) -> None:
+        legacy_label = " ".join(("Antigravity", "2.0"))
+        self.assertEqual(cli.VARIANTS["app"].pretty_name, "Antigravity")
+        self.assertIn(
+            "Name=Antigravity\n",
+            cli.render_desktop_entry(cli.VARIANTS["app"], self.paths.bin_link("app"), self.paths.cli_bin_path),
+        )
+        top_help = render_cli_help(["--help"])
+        self.assertNotIn(legacy_label, top_help)
         expected_flags = {
             "install": ["--mode", "--user", "--url", "--dry-run", "--yes", "--force", "--defer-if-running", "--no-timer"],
             "update": ["--mode", "--dry-run", "--yes", "--force", "--defer-if-running"],
@@ -4110,6 +4120,7 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
             with self.subTest(command=cmd):
                 sub_help = render_cli_help([cmd, "--help"])
                 self.assertNotIn("(Hub)", sub_help)
+                self.assertNotIn(legacy_label, sub_help)
                 for flag in flags:
                     self.assertIn(flag, sub_help)
                 entries = _parse_rendered_help_entries(sub_help)
@@ -4121,9 +4132,10 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
         out_app = io.StringIO()
         self.assertEqual(cli._prompt_install_mode(lambda _p: "1", out_app), "app")
         prompt_text = out_app.getvalue()
-        self.assertIn("1) Antigravity 2.0", prompt_text)
-        self.assertIn("2) Antigravity IDE", prompt_text)
+        self.assertIn("1) Antigravity\n", prompt_text)
+        self.assertIn("2) Antigravity IDE\n", prompt_text)
         self.assertNotIn("(Hub", prompt_text)
+        self.assertNotIn(" ".join(("Antigravity", "2.0")), prompt_text)
 
         out_ide = io.StringIO()
         self.assertEqual(cli._prompt_install_mode(lambda _p: "2", out_ide), "ide")
