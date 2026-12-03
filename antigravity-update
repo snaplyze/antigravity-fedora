@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 DEFAULT_REPO = "snaplyze/antigravity-fedora"
 
 WAYLAND_FLAGS = (
@@ -133,7 +133,10 @@ class VariantSpec:
     binary_name: str
     icon_name: str
     wm_class: str
+    generic_name: str
     comment: str
+    categories: str
+    keywords: str
     rpm_name: str
     legacy_dir_names: tuple[str, ...]
 
@@ -146,7 +149,10 @@ VARIANTS: dict[str, VariantSpec] = {
         binary_name="antigravity",
         icon_name="antigravity",
         wm_class="Antigravity",
-        comment="Experience liftoff",
+        generic_name="Agentic AI Workspace",
+        comment="Agentic desktop application for AI-assisted development",
+        categories="Development;IDE;",
+        keywords="antigravity;ai;agent;workspace;development;",
         rpm_name="antigravity2",
         legacy_dir_names=("antigravity-Linux", "Antigravity-Linux", "Antigravity-x64"),
     ),
@@ -157,7 +163,10 @@ VARIANTS: dict[str, VariantSpec] = {
         binary_name="antigravity-ide",
         icon_name="antigravity-ide",
         wm_class="antigravity-ide",
-        comment="Experience liftoff (IDE)",
+        generic_name="AI Code Editor",
+        comment="Agentic code editor and integrated development environment",
+        categories="Development;IDE;",
+        keywords="antigravity;ide;editor;vscode;ai;development;",
         rpm_name="antigravity2-ide",
         legacy_dir_names=("antigravity-ide-Linux",),
     ),
@@ -1718,16 +1727,16 @@ def render_desktop_entry(
         "Type=Application\n"
         f"Name={variant.pretty_name}\n"
         f"Comment={variant.comment}\n"
-        "GenericName=Text Editor\n"
+        f"GenericName={variant.generic_name}\n"
         f"Exec={formatted_bin} {WAYLAND_FLAGS} %F\n"
         f"Icon={variant.icon_name}\n"
         "Terminal=false\n"
-        "Categories=Development;IDE;TextEditor;\n"
+        f"Categories={variant.categories}\n"
         "MimeType=application/x-antigravity-workspace;\n"
         "StartupNotify=true\n"
         f"StartupWMClass={variant.wm_class}\n"
         "Actions=new-empty-window;check-updates;\n"
-        "Keywords=vscode;\n"
+        f"Keywords={variant.keywords}\n"
         "\n"
         "[Desktop Action new-empty-window]\n"
         "Name=New Empty Window\n"
