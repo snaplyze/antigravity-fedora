@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 
-Unofficial installer and updater for **Antigravity 2.0** and **Antigravity IDE** on Fedora, including Atomic desktops such as Silverblue and Kinoite. Everything stays in your home directory — no `sudo`, no RPMs, and no reboot for normal installs.
+Unofficial installer and updater for **Antigravity** and **Antigravity IDE** on Fedora, including Atomic desktops such as Silverblue and Kinoite. Everything stays in your home directory — no `sudo`, no RPMs, and no reboot for normal installs.
 
 > This is a community project and is not affiliated with Google. The Antigravity binaries are proprietary and subject to Google's terms.
 
@@ -14,7 +14,7 @@ Unofficial installer and updater for **Antigravity 2.0** and **Antigravity IDE**
 
 - **User-local install** under `~/.local/share/antigravity-fedora` with launchers in `~/.local/bin`.
 - **Fedora Atomic ready** — no `rpm-ostree` layering and no system-wide changes.
-- **One-command setup** for Antigravity 2.0 and Antigravity IDE.
+- **One-command setup** for Antigravity and Antigravity IDE.
 - **Safe updates** with staged extraction, atomic symlink swaps, and SHA-256 verification where upstream provides checksums.
 - **Background update checks** through a systemd user timer with clickable desktop notifications.
 - **Legacy migration** for prior `/opt` installs, legacy RPM packages, and Antigravity 1.x coexistence.
@@ -44,7 +44,7 @@ cd antigravity-fedora
 
 `install.sh` installs `antigravity-update` into `~/.local/bin` and runs `antigravity-update install`. Common flags:
 
-- `--mode app|ide`: install Antigravity 2.0 or Antigravity IDE (`agent` is an alias for `app`).
+- `--mode app|ide`: install Antigravity or Antigravity IDE (`agent` is an alias for `app`).
 - `--dry-run`: preview actions without making changes.
 - `-y`, `--yes`: accept prompts automatically.
 - `--no-timer`: skip enabling the systemd user update timer.

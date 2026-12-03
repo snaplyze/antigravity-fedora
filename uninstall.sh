@@ -5,10 +5,10 @@ usage() {
     cat <<'EOF'
 Usage: uninstall.sh [OPTIONS]
 
-Uninstall Antigravity 2.0 or Antigravity IDE.
+Uninstall Antigravity or Antigravity IDE.
 
 Options:
-  --app, --agent   Uninstall Antigravity 2.0
+  --app, --agent   Uninstall Antigravity
   --ide            Uninstall Antigravity IDE
   --both           Uninstall both
   --user           Only remove user-local files (skip legacy /opt and system paths)

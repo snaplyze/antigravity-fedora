@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-03
+
+### Changed
+
+- Rename the application display name to **Antigravity** (dropping the `2.0`
+  suffix) across the generated `.desktop` entry (`Name=Antigravity`), CLI
+  output, interactive prompts, help text, desktop notifications, `install.sh` /
+  `uninstall.sh`, and documentation.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added
@@ -36,7 +45,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - Harden `FileLock`, staged installation rollback, pre-swap running-process
   guards, and `SIGINT`/`SIGTERM` cleanup so failed, deferred, or interrupted
   installs and updates leave the active variant and launchers intact.
-- Fix numeric `execution_id` tie-breaking for equal Antigravity 2.0 versions
+- Fix numeric `execution_id` tie-breaking for equal Antigravity versions
   and strict semantic version tag validation.
 - Harden uninstall teardown across Fedora Workstation and Fedora Atomic:
   `--self`/`--purge` now also removes `~/.config/antigravity-update` without
@@ -66,7 +75,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- One-command installer for Antigravity 2.0 and Antigravity IDE on Fedora.
+- One-command installer for Antigravity and Antigravity IDE on Fedora.
 - User-local installation under `~/.local/share/antigravity-fedora`.
 - `antigravity-update` CLI with `check`, `status`, `update`, `self-update`,
   `install`, `uninstall`, `timer`, and `config` commands.
@@ -79,5 +88,6 @@ and this project follows [Semantic Versioning](https://semver.org/).
   1.x coexistence.
 - Offline test suite, CI, CodeQL analysis, and contributor documentation.
 
+[0.2.1]: https://github.com/snaplyze/antigravity-fedora/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/snaplyze/antigravity-fedora/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/snaplyze/antigravity-fedora/releases/tag/v0.1.0

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Installer and updater for Antigravity 2.0 and IDE."""
+"""Installer and updater for Antigravity and Antigravity IDE."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_REPO = "snaplyze/antigravity-fedora"
 
 WAYLAND_FLAGS = (
@@ -142,7 +142,7 @@ VARIANTS: dict[str, VariantSpec] = {
     "app": VariantSpec(
         key="app",
         short_name="antigravity",
-        pretty_name="Antigravity 2.0",
+        pretty_name="Antigravity",
         binary_name="antigravity",
         icon_name="antigravity",
         wm_class="Antigravity",
@@ -3679,8 +3679,8 @@ def cmd_config(
 
 def _prompt_install_mode(input_fn: Callable[[str], str], out: Any) -> str:
     print("Select what to install:", file=out)
-    print("  1) Antigravity 2.0", file=out)
-    print("  2) Antigravity IDE", file=out)
+    print(f"  1) {VARIANTS['app'].pretty_name}", file=out)
+    print(f"  2) {VARIANTS['ide'].pretty_name}", file=out)
     choice = input_fn("Enter choice [1-2]: ").strip()
     if choice == "1":
         return "app"
@@ -3691,8 +3691,8 @@ def _prompt_install_mode(input_fn: Callable[[str], str], out: Any) -> str:
 
 def _prompt_uninstall_targets(input_fn: Callable[[str], str], out: Any) -> list[str]:
     print("Select what to uninstall:", file=out)
-    print("  1) Antigravity 2.0", file=out)
-    print("  2) Antigravity IDE", file=out)
+    print(f"  1) {VARIANTS['app'].pretty_name}", file=out)
+    print(f"  2) {VARIANTS['ide'].pretty_name}", file=out)
     print("  3) Both", file=out)
     choice = input_fn("Enter choice [1-3]: ").strip()
     if choice == "1":
@@ -3904,12 +3904,12 @@ def uninstall_variants(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="antigravity-update",
-        description="Install and update Antigravity 2.0 and IDE.",
+        description="Install and update Antigravity and Antigravity IDE.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True, title="commands", metavar="<command>")
 
-    p_install = sub.add_parser("install", help="Install Antigravity 2.0 or Antigravity IDE")
+    p_install = sub.add_parser("install", help="Install Antigravity or Antigravity IDE")
     p_install.add_argument("--mode", choices=["app", "ide", "agent"], default=None, help="App to install (app/agent or ide)")
     p_install.add_argument("--user", action="store_true", help="Compatibility no-op (always installs to ~/.local)")
     p_install.add_argument("--url", default=None, help="Override upstream tarball URL")
@@ -3936,8 +3936,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_self.add_argument("--dry-run", action="store_true", help="Preview actions without making changes")
     p_self.add_argument("--force", action="store_true", help="Reinstall even if already up to date")
 
-    p_uninstall = sub.add_parser("uninstall", help="Uninstall Antigravity 2.0 or Antigravity IDE")
-    p_uninstall.add_argument("--app", "--agent", dest="app", action="store_true", help="Uninstall Antigravity 2.0")
+    p_uninstall = sub.add_parser("uninstall", help="Uninstall Antigravity or Antigravity IDE")
+    p_uninstall.add_argument("--app", "--agent", dest="app", action="store_true", help="Uninstall Antigravity")
     p_uninstall.add_argument("--ide", action="store_true", help="Uninstall Antigravity IDE")
     p_uninstall.add_argument("--both", action="store_true", help="Uninstall both")
     p_uninstall.add_argument("--user", action="store_true", help="Only remove user-local files (skip legacy /opt and system paths)")

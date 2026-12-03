@@ -418,6 +418,22 @@ class TestRepoInvariants(unittest.TestCase):
                 self.assertIn(release_install_url, text)
                 self.assertNotIn("raw.githubusercontent.com/snaplyze/antigravity-fedora/main/install.sh", text)
 
+    def test_app_display_name_omits_legacy_version_suffix(self) -> None:
+        forbidden = " ".join(("Antigravity", "2.0"))
+        for rel_path in (
+            "antigravity-update",
+            "install.sh",
+            "uninstall.sh",
+            "README.md",
+            "CHANGELOG.md",
+            "AGENTS.md",
+            "docs/ARCHITECTURE.md",
+            "docs/plan.md",
+        ):
+            text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            with self.subTest(path=rel_path):
+                self.assertNotIn(forbidden, text)
+
 
 class TestWorkflowDefinitions(unittest.TestCase):
     def test_all_workflows_enforce_supply_chain_hardening(self) -> None:

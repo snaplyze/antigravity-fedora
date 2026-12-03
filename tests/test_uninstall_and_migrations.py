@@ -148,10 +148,11 @@ class TestUninstallCLIAndTargets(BaseMigrationTestCase):
                 self.assertEqual(self.paths.variant_root("app").exists(), expect_app)
                 self.assertEqual(self.paths.variant_root("ide").exists(), expect_ide)
                 menu_text = out.getvalue()
-                self.assertIn("1) Antigravity 2.0", menu_text)
-                self.assertIn("2) Antigravity IDE", menu_text)
+                self.assertIn("1) Antigravity\n", menu_text)
+                self.assertIn("2) Antigravity IDE\n", menu_text)
                 self.assertIn("3) Both", menu_text)
                 self.assertNotIn("(Hub)", menu_text)
+                self.assertNotIn(" ".join(("Antigravity", "2.0")), menu_text)
 
     def test_interactive_menu_invalid_input(self) -> None:
         no_rpm = lambda cmd, **_kw: fake_completed(cmd, 1)
