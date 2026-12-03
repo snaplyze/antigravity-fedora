@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-03
+
+### Changed
+
+- Replace the hardcoded `GenericName=Text Editor`, `Categories`, and `Keywords`
+  fields in generated `.desktop` entries with per-variant metadata:
+  - **Antigravity (`app`):** `GenericName=Agentic AI Workspace`,
+    `Comment=Agentic desktop application for AI-assisted development`,
+    `Categories=Development;IDE;`, and
+    `Keywords=antigravity;ai;agent;workspace;development;`.
+  - **Antigravity IDE (`ide`):** `GenericName=AI Code Editor`,
+    `Comment=Agentic code editor and integrated development environment`,
+    `Categories=Development;IDE;`, and
+    `Keywords=antigravity;ide;editor;vscode;ai;development;`.
+
 ## [0.2.1] - 2026-12-03
 
 ### Changed
@@ -88,6 +103,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
   1.x coexistence.
 - Offline test suite, CI, CodeQL analysis, and contributor documentation.
 
+[0.2.2]: https://github.com/snaplyze/antigravity-fedora/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/snaplyze/antigravity-fedora/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/snaplyze/antigravity-fedora/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/snaplyze/antigravity-fedora/releases/tag/v0.1.0

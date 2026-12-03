@@ -4100,10 +4100,25 @@ class TestCLIErgonomics(BaseUpdaterTestCase):
     def test_public_subcommand_help_documents_flags_and_consistent_naming(self) -> None:
         legacy_label = " ".join(("Antigravity", "2.0"))
         self.assertEqual(cli.VARIANTS["app"].pretty_name, "Antigravity")
-        self.assertIn(
-            "Name=Antigravity\n",
-            cli.render_desktop_entry(cli.VARIANTS["app"], self.paths.bin_link("app"), self.paths.cli_bin_path),
+        app_desktop = cli.render_desktop_entry(
+            cli.VARIANTS["app"], self.paths.bin_link("app"), self.paths.cli_bin_path
         )
+        self.assertIn("Name=Antigravity\n", app_desktop)
+        self.assertIn("GenericName=Agentic AI Workspace\n", app_desktop)
+        self.assertIn("Comment=Agentic desktop application for AI-assisted development\n", app_desktop)
+        self.assertIn("Categories=Development;IDE;\n", app_desktop)
+        self.assertIn("Keywords=antigravity;ai;agent;workspace;development;\n", app_desktop)
+        self.assertNotIn("GenericName=Text Editor\n", app_desktop)
+
+        ide_desktop = cli.render_desktop_entry(
+            cli.VARIANTS["ide"], self.paths.bin_link("ide"), self.paths.cli_bin_path
+        )
+        self.assertIn("Name=Antigravity IDE\n", ide_desktop)
+        self.assertIn("GenericName=AI Code Editor\n", ide_desktop)
+        self.assertIn("Comment=Agentic code editor and integrated development environment\n", ide_desktop)
+        self.assertIn("Categories=Development;IDE;\n", ide_desktop)
+        self.assertIn("Keywords=antigravity;ide;editor;vscode;ai;development;\n", ide_desktop)
+        self.assertNotIn("GenericName=Text Editor\n", ide_desktop)
         top_help = render_cli_help(["--help"])
         self.assertNotIn(legacy_label, top_help)
         expected_flags = {
