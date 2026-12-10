@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+  <title id="title">Antigravity Fedora</title>
+  <desc id="desc">Установщик и автообновлятор Antigravity и Antigravity IDE для Fedora Workstation и Fedora Atomic без sudo и RPM.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="55%" stop-color="#0E172A"/>
+      <stop offset="100%" stop-color="#0B1325"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="45%" stop-color="#6366F1" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#3C6EB4" stop-opacity="0.4"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="170" cy="160" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.26"/>
+      <stop offset="50%" stop-color="#3C6EB4" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#090E1A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="1060" cy="60" r="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.18"/>
+      <stop offset="60%" stop-color="#3C6EB4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#090E1A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="emblemBox" x1="88" y1="78" x2="252" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172544"/>
+      <stop offset="100%" stop-color="#0D162B"/>
+    </linearGradient>
+    <linearGradient id="emblemStroke" x1="88" y1="78" x2="252" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="deltaLeft" x1="170" y1="104" x2="128" y2="206" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#3C6EB4"/>
+    </linearGradient>
+    <linearGradient id="deltaRight" x1="170" y1="104" x2="212" y2="206" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="45%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="orbitStroke" x1="104" y1="188" x2="236" y2="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.15"/>
+      <stop offset="50%" stop-color="#7DD3FC" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="accentText" x1="630" y1="115" x2="860" y2="165" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="topSheen" x1="120" y1="0" x2="760" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#7DD3FC" stop-opacity="0.7"/>
+      <stop offset="65%" stop-color="#818CF8" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#94A3B8" fill-opacity="0.11"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="1" y="1" width="1198" height="318" rx="20"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <rect x="0" y="0" width="1200" height="320" fill="url(#bg)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#dotGrid)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#glowLeft)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#glowRight)"/>
+
+    <!-- Subtle architectural orbital arcs on the right -->
+    <g fill="none" stroke="#38BDF8" stroke-opacity="0.09" stroke-width="1.2">
+      <circle cx="1115" cy="160" r="145"/>
+      <circle cx="1115" cy="160" r="225"/>
+      <circle cx="1115" cy="160" r="305"/>
+    </g>
+    <circle cx="970" cy="160" r="3.5" fill="#38BDF8" fill-opacity="0.55"/>
+    <circle cx="1012" cy="54" r="2.5" fill="#818CF8" fill-opacity="0.55"/>
+    <circle cx="1088" cy="285" r="2.5" fill="#7DD3FC" fill-opacity="0.4"/>
+
+    <!-- Top highlight specular hairline -->
+    <line x1="120" y1="1.5" x2="760" y2="1.5" stroke="url(#topSheen)" stroke-width="1.5"/>
+
+    <!-- Emblem Container -->
+    <rect x="88" y="78" width="164" height="164" rx="34" fill="url(#emblemBox)" stroke="url(#emblemStroke)" stroke-width="1.5"/>
+    <ellipse cx="170" cy="212" rx="36" ry="6" fill="#38BDF8" fill-opacity="0.18"/>
+
+    <!-- Back half of orbital ring -->
+    <ellipse cx="170" cy="162" rx="64" ry="20" transform="rotate(-20 170 162)" fill="none" stroke="url(#orbitStroke)" stroke-width="2.2" stroke-dasharray="145 140"/>
+
+    <!-- Levitating Antigravity Delta Prism -->
+    <polygon points="170,104 126,198 152,198 170,156" fill="url(#deltaLeft)"/>
+    <polygon points="170,104 214,198 188,198 170,156" fill="url(#deltaRight)"/>
+    <polygon points="170,145 153,182 187,182" fill="#0B1325" fill-opacity="0.55"/>
+    <polygon points="170,156 158,182 182,182" fill="#7DD3FC" fill-opacity="0.85"/>
+
+    <!-- Front orbital arc + satellite dot -->
+    <path d="M 110 183 A 64 20 -20 0 0 230 141" fill="none" stroke="#7DD3FC" stroke-width="2.4" stroke-linecap="round"/>
+    <circle cx="228" cy="142" r="5" fill="#E0F2FE"/>
+    <circle cx="228" cy="142" r="10" fill="#38BDF8" fill-opacity="0.28"/>
+
+    <!-- Eyebrow badge -->
+    <rect x="292" y="64" width="428" height="28" rx="14" fill="#172544" fill-opacity="0.9" stroke="#38BDF8" stroke-opacity="0.32" stroke-width="1"/>
+    <circle cx="310" cy="78" r="4" fill="#38BDF8"/>
+    <text x="324" y="82.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" letter-spacing="1.0" fill="#BAE6FD">FEDORA WORKSTATION &amp; ATOMIC · ЛОКАЛЬНЫЙ CLI</text>
+
+    <!-- Main Wordmark -->
+    <text x="292" y="152" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2" fill="#F8FAFC">Antigravity <tspan fill="url(#accentText)">Fedora</tspan></text>
+
+    <!-- Subtitle -->
+    <text x="292" y="192" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19.5" font-weight="400" fill="#CBD5E1">Установщик и автообновлятор Antigravity и Antigravity IDE без sudo и RPM</text>
+
+    <!-- Feature Pills -->
+    <g font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" text-anchor="middle">
+      <rect x="292" y="220" width="154" height="34" rx="17" fill="#13223F" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1"/>
+      <text x="369" y="241.5" fill="#E0F2FE">Без sudo и RPM</text>
+
+      <rect x="458" y="220" width="204" height="34" rx="17" fill="#13223F" stroke="#818CF8" stroke-opacity="0.38" stroke-width="1"/>
+      <text x="560" y="241.5" fill="#E0E7FF">Атомарные обновления</text>
+
+      <rect x="674" y="220" width="168" height="34" rx="17" fill="#13223F" stroke="#34D399" stroke-opacity="0.35" stroke-width="1"/>
+      <text x="758" y="241.5" fill="#D1FAE5">Проверка SHA-256</text>
+
+      <rect x="854" y="220" width="186" height="34" rx="17" fill="#13223F" stroke="#60A5FA" stroke-opacity="0.35" stroke-width="1"/>
+      <text x="947" y="241.5" fill="#DBEAFE">Только Python stdlib</text>
+    </g>
+  </g>
+
+  <rect x="1" y="1" width="1198" height="318" rx="20" fill="none" stroke="url(#borderGrad)" stroke-width="1.5"/>
+</svg>
