@@ -412,7 +412,7 @@ class TestRepoInvariants(unittest.TestCase):
         release_install_url = (
             "https://github.com/snaplyze/antigravity-fedora/releases/latest/download/install.sh"
         )
-        for rel_path in ("README.md", "docs/RELEASING.md"):
+        for rel_path in ("README.md", "README.ru.md", "docs/RELEASING.md"):
             text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
             with self.subTest(doc=rel_path):
                 self.assertIn(release_install_url, text)
@@ -425,6 +425,11 @@ class TestRepoInvariants(unittest.TestCase):
             "install.sh",
             "uninstall.sh",
             "README.md",
+            "README.ru.md",
+            "docs/assets/banner-dark.svg",
+            "docs/assets/banner-light.svg",
+            "docs/assets/banner-ru-dark.svg",
+            "docs/assets/banner-ru-light.svg",
             "CHANGELOG.md",
             "AGENTS.md",
             "docs/ARCHITECTURE.md",

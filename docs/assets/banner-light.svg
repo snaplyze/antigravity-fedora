@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+  <title id="title">Antigravity Fedora</title>
+  <desc id="desc">Zero-sudo installer and atomic updater for Antigravity and Antigravity IDE on Fedora Workstation and Atomic desktops.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F5F9FF"/>
+      <stop offset="100%" stop-color="#EDF4FF"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3C6EB4" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.3"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="170" cy="160" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#3C6EB4" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="1060" cy="60" r="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.12"/>
+      <stop offset="60%" stop-color="#38BDF8" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="emblemBox" x1="88" y1="78" x2="252" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EAF2FF"/>
+    </linearGradient>
+    <linearGradient id="emblemStroke" x1="88" y1="78" x2="252" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3C6EB4" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="deltaLeft" x1="170" y1="104" x2="128" y2="206" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#294172"/>
+    </linearGradient>
+    <linearGradient id="deltaRight" x1="170" y1="104" x2="212" y2="206" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#3C6EB4"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="orbitStroke" x1="104" y1="188" x2="236" y2="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7" stop-opacity="0.2"/>
+      <stop offset="50%" stop-color="#0EA5E9" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#4F46E5" stop-opacity="0.3"/>
+    </linearGradient>
+    <linearGradient id="accentText" x1="630" y1="115" x2="860" y2="165" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#294172"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.09"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="1" y="1" width="1198" height="318" rx="20"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <rect x="0" y="0" width="1200" height="320" fill="url(#bg)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#dotGrid)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#glowLeft)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#glowRight)"/>
+
+    <!-- Subtle architectural orbital arcs on the right -->
+    <g fill="none" stroke="#3C6EB4" stroke-opacity="0.11" stroke-width="1.2">
+      <circle cx="1115" cy="160" r="145"/>
+      <circle cx="1115" cy="160" r="225"/>
+      <circle cx="1115" cy="160" r="305"/>
+    </g>
+    <circle cx="970" cy="160" r="3.5" fill="#0284C7" fill-opacity="0.5"/>
+    <circle cx="1012" cy="54" r="2.5" fill="#4F46E5" fill-opacity="0.45"/>
+    <circle cx="1088" cy="285" r="2.5" fill="#3C6EB4" fill-opacity="0.35"/>
+
+    <!-- Emblem Container -->
+    <rect x="88" y="78" width="164" height="164" rx="34" fill="url(#emblemBox)" stroke="url(#emblemStroke)" stroke-width="1.5"/>
+    <ellipse cx="170" cy="212" rx="36" ry="6" fill="#2563EB" fill-opacity="0.14"/>
+
+    <!-- Back half of orbital ring -->
+    <ellipse cx="170" cy="162" rx="64" ry="20" transform="rotate(-20 170 162)" fill="none" stroke="url(#orbitStroke)" stroke-width="2.2" stroke-dasharray="145 140"/>
+
+    <!-- Levitating Antigravity Delta Prism -->
+    <polygon points="170,104 126,198 152,198 170,156" fill="url(#deltaLeft)"/>
+    <polygon points="170,104 214,198 188,198 170,156" fill="url(#deltaRight)"/>
+    <polygon points="170,145 153,182 187,182" fill="#EFF6FF" fill-opacity="0.72"/>
+    <polygon points="170,156 158,182 182,182" fill="#0284C7" fill-opacity="0.88"/>
+
+    <!-- Front orbital arc + satellite dot -->
+    <path d="M 110 183 A 64 20 -20 0 0 230 141" fill="none" stroke="#0284C7" stroke-width="2.4" stroke-linecap="round"/>
+    <circle cx="228" cy="142" r="5" fill="#0284C7"/>
+    <circle cx="228" cy="142" r="10" fill="#38BDF8" fill-opacity="0.28"/>
+
+    <!-- Eyebrow badge -->
+    <rect x="292" y="64" width="400" height="28" rx="14" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1"/>
+    <circle cx="310" cy="78" r="4" fill="#2563EB"/>
+    <text x="324" y="82.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" letter-spacing="1.1" fill="#1E40AF">FEDORA WORKSTATION &amp; ATOMIC · USER-LOCAL</text>
+
+    <!-- Main Wordmark -->
+    <text x="292" y="152" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2" fill="#0F172A">Antigravity <tspan fill="url(#accentText)">Fedora</tspan></text>
+
+    <!-- Subtitle -->
+    <text x="292" y="192" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="400" fill="#475569">Zero-sudo installer and atomic updater for Antigravity &amp; Antigravity IDE</text>
+
+    <!-- Feature Pills -->
+    <g font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" text-anchor="middle">
+      <rect x="292" y="220" width="166" height="34" rx="17" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.2"/>
+      <text x="375" y="241.5" fill="#0369A1">No sudo · No RPM</text>
+
+      <rect x="470" y="220" width="184" height="34" rx="17" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+      <text x="562" y="241.5" fill="#3730A3">Atomic Symlink Swaps</text>
+
+      <rect x="666" y="220" width="156" height="34" rx="17" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+      <text x="744" y="241.5" fill="#047857">SHA-256 Verified</text>
+
+      <rect x="834" y="220" width="174" height="34" rx="17" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+      <text x="921" y="241.5" fill="#1D4ED8">Python Stdlib Only</text>
+    </g>
+  </g>
+
+  <rect x="1" y="1" width="1198" height="318" rx="20" fill="none" stroke="url(#borderGrad)" stroke-width="1.5"/>
+</svg>

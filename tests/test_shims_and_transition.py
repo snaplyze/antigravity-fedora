@@ -6,12 +6,15 @@ import os
 import re
 import stat
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 if __package__:
     from .support import (
         INSTALL_SH,
         README_MD,
+        README_RU_MD,
+        REPO_ROOT,
         UNINSTALL_SH,
         ShimTestCase,
         render_cli_help,
@@ -23,6 +26,8 @@ else:
     from support import (
         INSTALL_SH,
         README_MD,
+        README_RU_MD,
+        REPO_ROOT,
         UNINSTALL_SH,
         ShimTestCase,
         render_cli_help,
@@ -1020,16 +1025,108 @@ class TestUninstallShim(ShimTestCase):
                 self.assertEqual(self.read_curl_calls(), [])
 
 
+_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
+_HTML_TARGET_RE = re.compile(r'\b(?:href|src|srcset)="([^"]+)"')
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
+
+
+def _github_heading_slugs(markdown: str) -> set[str]:
+    slugs: set[str] = set()
+    for match in _HEADING_RE.finditer(markdown):
+        heading = match.group(1).strip().lower()
+        slug = re.sub(r"[^\w\s-]", "", heading).replace(" ", "-")
+        slugs.add(slug)
+    return slugs
+
+
 class TestReadme(unittest.TestCase):
     def test_readme_documents_install_and_force_reinstall(self) -> None:
-        readme = README_MD.read_text(encoding="utf-8")
+        for path in (README_MD, README_RU_MD):
+            readme = path.read_text(encoding="utf-8")
+            with self.subTest(doc=path.name):
+                self.assertIn("install.sh", readme)
+                self.assertIn("antigravity-update", readme)
+                self.assertIn("--force", readme)
+                self.assertNotIn("RPM Build (Deprecated)", readme)
+                self.assertNotIn("build.sh", readme)
+                self.assertNotIn("build-ide.sh", readme)
 
-        self.assertIn("install.sh", readme)
-        self.assertIn("antigravity-update", readme)
-        self.assertIn("--force", readme)
-        self.assertNotIn("RPM Build (Deprecated)", readme)
-        self.assertNotIn("build.sh", readme)
-        self.assertNotIn("build-ide.sh", readme)
+    def test_readmes_link_mutually_and_reference_existing_local_targets(self) -> None:
+        en_text = README_MD.read_text(encoding="utf-8")
+        ru_text = README_RU_MD.read_text(encoding="utf-8")
+
+        self.assertIn("README.ru.md", en_text)
+        self.assertIn("README.md", ru_text)
+
+        for path, text in ((README_MD, en_text), (README_RU_MD, ru_text)):
+            slugs = _github_heading_slugs(text)
+            targets = [
+                *(_MARKDOWN_LINK_RE.findall(text)),
+                *(_HTML_TARGET_RE.findall(text)),
+            ]
+            self.assertTrue(targets, f"{path.name} should contain links and asset references")
+            for target in targets:
+                if target.startswith(("https://", "http://", "mailto:")):
+                    continue
+                if target.startswith("#"):
+                    self.assertIn(
+                        target[1:],
+                        slugs,
+                        f"{path.name} has broken in-page anchor {target!r}",
+                    )
+                    continue
+                rel_path = target.split("#", 1)[0]
+                resolved = (path.parent / rel_path).resolve()
+                self.assertTrue(
+                    resolved.is_relative_to(REPO_ROOT),
+                    f"{path.name} local target {target!r} escapes repository root",
+                )
+                self.assertTrue(
+                    resolved.exists(),
+                    f"{path.name} references missing local target {target!r}",
+                )
+
+    def test_readme_svg_banners_are_valid_and_github_safe(self) -> None:
+        banners = {
+            README_MD: ("docs/assets/banner-dark.svg", "docs/assets/banner-light.svg"),
+            README_RU_MD: ("docs/assets/banner-ru-dark.svg", "docs/assets/banner-ru-light.svg"),
+        }
+        forbidden_tags = {"script", "foreignobject"}
+
+        for readme_path, rel_banners in banners.items():
+            readme_text = readme_path.read_text(encoding="utf-8")
+            for rel_banner in rel_banners:
+                with self.subTest(banner=rel_banner):
+                    self.assertIn(rel_banner, readme_text)
+                    svg_path = REPO_ROOT / rel_banner
+                    self.assertTrue(svg_path.is_file(), f"Missing SVG banner: {rel_banner}")
+                    root = ET.parse(svg_path).getroot()
+                    self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+                    self.assertTrue(root.attrib.get("width"))
+                    self.assertTrue(root.attrib.get("height"))
+                    self.assertTrue(root.attrib.get("viewBox"))
+                    for elem in root.iter():
+                        local_tag = elem.tag.rsplit("}", 1)[-1].lower()
+                        self.assertNotIn(
+                            local_tag,
+                            forbidden_tags,
+                            f"{rel_banner} contains disallowed SVG tag <{local_tag}>",
+                        )
+                        for attr, value in elem.attrib.items():
+                            self.assertFalse(
+                                attr.lower().startswith("on"),
+                                f"{rel_banner} contains inline event handler {attr!r}",
+                            )
+                            self.assertNotIn(
+                                "http://",
+                                value.lower(),
+                                f"{rel_banner} contains external http URL in {attr!r}",
+                            )
+                            self.assertNotIn(
+                                "https://",
+                                value.lower(),
+                                f"{rel_banner} contains external https URL in {attr!r}",
+                            )
 
 
 if __name__ == "__main__":
