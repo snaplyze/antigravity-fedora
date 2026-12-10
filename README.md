@@ -21,7 +21,7 @@
 
 <p>
   Unofficial user-local installer and updater for <strong>Antigravity</strong> and <strong>Antigravity IDE</strong> on Fedora Workstation and Fedora Atomic desktops (Silverblue, Kinoite, and spins).<br>
-  Everything lives cleanly inside <code>~/.local</code> — no <code>sudo</code>, no RPMs, no <code>rpm-ostree</code> layering, and no reboots.
+  Everything lives cleanly inside your home directory (<code>~/.local</code> and <code>~/.config</code>) — no <code>sudo</code>, no RPMs, no <code>rpm-ostree</code> layering, and no reboots.
 </p>
 
 <p>
@@ -82,7 +82,7 @@ When run from a user-owned, non-world-writable clone without symlinks, `./instal
 | `--dry-run` | Preview all actions without persisting files or changing symlinks. |
 | `-y`, `--yes` | Accept interactive prompts automatically. |
 | `--force` | Reinstall even if the installed version is already current. |
-| `--defer-if-running` | Skip activation if the target app is currently running. |
+| `--defer-if-running` | Skip install or update if the target app is currently running. |
 | `--no-timer` | Skip enabling the `systemd` user update timer. |
 | `--url URL` | Override the upstream tarball URL. |
 
@@ -255,9 +255,9 @@ Antigravity Fedora is built with defensive defaults for untrusted network paths 
 
 - **No root for normal operations:** Installs, updates, desktop integration, and background checks run strictly as your user account.
 - **Verified release bootstrapping:** Remote installs fetch `install.sh`, `antigravity-update`, and `SHA256SUMS` from immutable GitHub Releases over HTTPS (blocking HTTPS-to-HTTP redirect downgrades).
-- **Hardened archive extraction:** Streams tarballs directly with Python's `tarfile` inside a per-run staging directory under the variant folder (never `/tmp`), blocking path traversal, symlink/hardlink/special-file escapes, setuid/setgid bits, sparse entries, and zip-bomb payload/metadata limits.
+- **Hardened archive extraction:** Streams tarballs directly with Python's `tarfile` inside a per-run staging directory under the variant folder (never `/tmp`), blocking path traversal, symlink/hardlink/special-file escapes, setuid/setgid bits, and sparse entries while enforcing strict payload and metadata limits against zip-bombs.
 - **Bounded parsing & I/O:** Enforces strict response-size bounds on API, checksum, and metadata requests, bounded ASAR icon extraction, and a `500 MiB` minimum free-space check before downloading archives.
-- **Explicit privilege boundary:** `sudo` is only ever offered for optional interactive cleanup of legacy `/opt` directories — exact commands are previewed before confirmation, and `sudo` is never invoked in non-TTY environments (even with `--yes`).
+- **Explicit privilege boundary:** `sudo` is only ever offered for optional cleanup of legacy `/opt` and system-wide files — exact commands are always previewed before running (with confirmation unless `--yes` is passed in a TTY), and `sudo` is never invoked in non-TTY environments (even with `--yes`).
 
 To report a security vulnerability privately, see [SECURITY.md](SECURITY.md) or open a [GitHub Security Advisory](https://github.com/snaplyze/antigravity-fedora/security/advisories/new).
 

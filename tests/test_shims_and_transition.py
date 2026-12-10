@@ -1025,9 +1025,25 @@ class TestUninstallShim(ShimTestCase):
                 self.assertEqual(self.read_curl_calls(), [])
 
 
-_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
+_FENCED_CODE_BLOCK_RE = re.compile(r"(?ms)^```[^\n]*\n.*?^```[ \t]*$")
+_MARKDOWN_LINK_RE = re.compile(
+    r"\[!\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)\]\(([^)\s]+)(?:\s+[^)]*)?\)"
+    r"|!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)"
+)
 _HTML_TARGET_RE = re.compile(r'\b(?:href|src|srcset)="([^"]+)"')
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
+
+
+def _strip_fenced_code_blocks(markdown: str) -> str:
+    return _FENCED_CODE_BLOCK_RE.sub("", markdown)
+
+
+def _extract_markdown_targets(markdown: str) -> list[str]:
+    targets: list[str] = []
+    for match in _MARKDOWN_LINK_RE.finditer(markdown):
+        targets.extend(group for group in match.groups() if group)
+    targets.extend(_HTML_TARGET_RE.findall(markdown))
+    return targets
 
 
 def _github_heading_slugs(markdown: str) -> set[str]:
@@ -1052,19 +1068,21 @@ class TestReadme(unittest.TestCase):
                 self.assertNotIn("build-ide.sh", readme)
 
     def test_readmes_link_mutually_and_reference_existing_local_targets(self) -> None:
-        en_text = README_MD.read_text(encoding="utf-8")
-        ru_text = README_RU_MD.read_text(encoding="utf-8")
+        expected_counterpart = {
+            README_MD: "README.ru.md",
+            README_RU_MD: "README.md",
+        }
 
-        self.assertIn("README.ru.md", en_text)
-        self.assertIn("README.md", ru_text)
-
-        for path, text in ((README_MD, en_text), (README_RU_MD, ru_text)):
-            slugs = _github_heading_slugs(text)
-            targets = [
-                *(_MARKDOWN_LINK_RE.findall(text)),
-                *(_HTML_TARGET_RE.findall(text)),
-            ]
+        for path, counterpart in expected_counterpart.items():
+            stripped = _strip_fenced_code_blocks(path.read_text(encoding="utf-8"))
+            slugs = _github_heading_slugs(stripped)
+            targets = _extract_markdown_targets(stripped)
             self.assertTrue(targets, f"{path.name} should contain links and asset references")
+            self.assertIn(
+                counterpart,
+                targets,
+                f"{path.name} must link directly to {counterpart}",
+            )
             for target in targets:
                 if target.startswith(("https://", "http://", "mailto:")):
                     continue
@@ -1091,13 +1109,24 @@ class TestReadme(unittest.TestCase):
             README_MD: ("docs/assets/banner-dark.svg", "docs/assets/banner-light.svg"),
             README_RU_MD: ("docs/assets/banner-ru-dark.svg", "docs/assets/banner-ru-light.svg"),
         }
-        forbidden_tags = {"script", "foreignobject"}
+        forbidden_tags = {
+            "script",
+            "foreignobject",
+            "style",
+            "image",
+            "iframe",
+            "object",
+            "embed",
+        }
+        forbidden_uri_tokens = ("http://", "https://", "javascript:", "data:", "//")
 
         for readme_path, rel_banners in banners.items():
-            readme_text = readme_path.read_text(encoding="utf-8")
+            readme_targets = _extract_markdown_targets(
+                _strip_fenced_code_blocks(readme_path.read_text(encoding="utf-8"))
+            )
             for rel_banner in rel_banners:
                 with self.subTest(banner=rel_banner):
-                    self.assertIn(rel_banner, readme_text)
+                    self.assertIn(rel_banner, readme_targets)
                     svg_path = REPO_ROOT / rel_banner
                     self.assertTrue(svg_path.is_file(), f"Missing SVG banner: {rel_banner}")
                     root = ET.parse(svg_path).getroot()
@@ -1112,21 +1141,27 @@ class TestReadme(unittest.TestCase):
                             forbidden_tags,
                             f"{rel_banner} contains disallowed SVG tag <{local_tag}>",
                         )
+                        if elem.text:
+                            text_lower = elem.text.lower()
+                            for token in ("http://", "https://", "javascript:", "data:"):
+                                self.assertNotIn(
+                                    token,
+                                    text_lower,
+                                    f"{rel_banner} contains forbidden URI token {token!r} in text",
+                                )
                         for attr, value in elem.attrib.items():
+                            local_attr = attr.rsplit("}", 1)[-1].lower()
                             self.assertFalse(
-                                attr.lower().startswith("on"),
+                                local_attr.startswith("on"),
                                 f"{rel_banner} contains inline event handler {attr!r}",
                             )
-                            self.assertNotIn(
-                                "http://",
-                                value.lower(),
-                                f"{rel_banner} contains external http URL in {attr!r}",
-                            )
-                            self.assertNotIn(
-                                "https://",
-                                value.lower(),
-                                f"{rel_banner} contains external https URL in {attr!r}",
-                            )
+                            val_lower = value.lower()
+                            for token in forbidden_uri_tokens:
+                                self.assertNotIn(
+                                    token,
+                                    val_lower,
+                                    f"{rel_banner} contains disallowed URI token {token!r} in {attr!r}",
+                                )
 
 
 if __name__ == "__main__":
