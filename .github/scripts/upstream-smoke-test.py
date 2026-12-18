@@ -110,20 +110,7 @@ def smoke_test_variant(
             )
             bundle_dir = cli.extract_tarball(archive_path, extract_dir)
             archive_path.unlink(missing_ok=True)
-            binary_name = cli.VARIANTS[variant].binary_name
-            binary_path = bundle_dir / binary_name
-            if binary_path.is_symlink():
-                raise cli.UpdaterError(
-                    f"Extracted bundle for {variant} has symlinked binary {binary_name}"
-                )
-            if not binary_path.is_file():
-                raise cli.UpdaterError(
-                    f"Extracted bundle for {variant} is missing binary {binary_name}"
-                )
-            if not binary_path.resolve().is_relative_to(bundle_dir.resolve()):
-                raise cli.UpdaterError(
-                    f"Extracted bundle binary {binary_name} for {variant} escapes bundle directory"
-                )
+            cli.resolve_bundle_binary(variant, bundle_dir)
             icon_bytes = cli.extract_icon(variant, bundle_dir)
             return digest, len(icon_bytes)
 

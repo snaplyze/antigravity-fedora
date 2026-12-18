@@ -1321,9 +1321,12 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         bad_hub = build_hub_tarball(binary_name="wrong-hub-bin", nested_icon=True)
         bad_ide = build_ide_tarball(binary_name="wrong-ide-bin")
 
-        for variant, expected_bin in (
-            ("app", cli.VARIANTS["app"].binary_name),
-            ("ide", cli.VARIANTS["ide"].binary_name),
+        for variant, expected_message in (
+            (
+                "app",
+                "Expected binary 'antigravity-app' or 'antigravity' not found in extracted archive",
+            ),
+            ("ide", "Expected binary 'antigravity-ide' not found in extracted archive"),
         ):
             with self.subTest(variant=variant):
                 urlopen, _ = self._make_mock_urlopen(
@@ -1335,7 +1338,18 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
                 output = buf.getvalue()
                 self.assertEqual(rc, 1)
                 self.assertIn(f"[FAIL] {variant}:", output)
-                self.assertIn(f"missing binary {expected_bin}", output)
+                self.assertIn(expected_message, output)
+
+        # Legacy app bundles using the pre-2.42 binary name remain accepted by the smoke test.
+        legacy_urlopen, _ = self._make_mock_urlopen(
+            hub_tarball=build_hub_tarball(binary_name="antigravity", nested_icon=True),
+        )
+        legacy_out = io.StringIO()
+        legacy_rc = smoke_test.main(
+            ["--variant", "app"], urlopen=legacy_urlopen, out=legacy_out, cli=cli
+        )
+        self.assertEqual(legacy_rc, 0, legacy_out.getvalue())
+        self.assertIn("[PASS] app:", legacy_out.getvalue())
 
         # Symlinked binary in extracted bundle is also rejected by smoke test
         sym_buf = io.BytesIO()
@@ -1361,7 +1375,10 @@ class TestUpstreamSmokeTestScript(unittest.TestCase):
         sym_out = io.StringIO()
         rc_sym = smoke_test.main(["--variant", "ide"], urlopen=sym_urlopen, out=sym_out, cli=cli)
         self.assertEqual(rc_sym, 1)
-        self.assertIn("symlinked binary antigravity-ide", sym_out.getvalue())
+        self.assertIn(
+            "Refusing symlinked binary 'antigravity-ide' in extracted archive",
+            sym_out.getvalue(),
+        )
 
     def test_content_length_requirement_driven_by_release_sha256(self) -> None:
         # IDE provides SHA-256, so missing Content-Length still succeeds.

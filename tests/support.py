@@ -166,7 +166,7 @@ def build_asar(files_tree: dict[str, Any], payloads: bytes) -> bytes:
 @functools.lru_cache(maxsize=16)
 def build_hub_tarball(
     *,
-    binary_name: str = "antigravity",
+    binary_name: str = "antigravity-app",
     icon_bytes: bytes = FAKE_PNG,
     nested_icon: bool = False,
 ) -> bytes:
