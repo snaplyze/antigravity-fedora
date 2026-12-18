@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-18
+
+### Fixed
+
+- Support upstream Antigravity 2.42.0+ Linux archives that renamed the app
+  executable from `antigravity` to `antigravity-app`: the updater and scheduled
+  upstream smoke test now locate the bundle binary from ordered candidates
+  (`antigravity-app`, then legacy `antigravity` for older or custom archives),
+  keep the `~/.local/bin/antigravity` launcher symlink and desktop entry, and
+  repoint it at the actual executable name on install and upgrade.
+
 ## [0.2.2] - 2026-12-03
 
 ### Changed
@@ -103,6 +114,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
   1.x coexistence.
 - Offline test suite, CI, CodeQL analysis, and contributor documentation.
 
+[0.2.3]: https://github.com/snaplyze/antigravity-fedora/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/snaplyze/antigravity-fedora/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/snaplyze/antigravity-fedora/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/snaplyze/antigravity-fedora/compare/v0.1.0...v0.2.0

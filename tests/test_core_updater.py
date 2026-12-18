@@ -1146,8 +1146,31 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
                 is_tty=False,
                 out=io.StringIO(),
             )
-        self.assertIn("Expected binary 'antigravity' not found", str(bin_ctx.exception))
+        self.assertIn(
+            "Expected binary 'antigravity-app' or 'antigravity' not found",
+            str(bin_ctx.exception),
+        )
         self.assertEqual(list(self.paths.staging_dir("app").iterdir()), [])
+
+    def test_resolve_bundle_binary_current_legacy_priority_and_symlink(self) -> None:
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        (bundle / "antigravity").write_text("#!/bin/sh\n", encoding="utf-8")
+        self.assertEqual(cli.resolve_bundle_binary("app", bundle).name, "antigravity")
+        (bundle / "antigravity-app").write_text("#!/bin/sh\n", encoding="utf-8")
+        self.assertEqual(cli.resolve_bundle_binary("app", bundle).name, "antigravity-app")
+
+        with self.assertRaises(cli.UpdaterError) as missing_ctx:
+            cli.resolve_bundle_binary("ide", bundle)
+        self.assertIn("Expected binary 'antigravity-ide' not found", str(missing_ctx.exception))
+
+        sym_bundle = self.root / "bundle-sym"
+        sym_bundle.mkdir()
+        (sym_bundle / "real").write_text("#!/bin/sh\n", encoding="utf-8")
+        os.symlink("real", sym_bundle / "antigravity-app")
+        with self.assertRaises(cli.UpdaterError) as sym_ctx:
+            cli.resolve_bundle_binary("app", sym_bundle)
+        self.assertIn("Refusing symlinked binary 'antigravity-app'", str(sym_ctx.exception))
 
     def test_ide_sha256_valid_and_mismatch_preserves_current(self) -> None:
         # Pre-existing v1 install
@@ -1658,7 +1681,8 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
 
 class TestAtomicSwapAndLock(BaseUpdaterTestCase):
     def test_fresh_install_upgrade_prune_and_failure_rollback(self) -> None:
-        routes1, _ = hub_routes("2.35.0", "1")
+        legacy_tarball = build_hub_tarball(binary_name="antigravity")
+        routes1, _ = hub_routes("2.35.0", "1", tarball=legacy_tarball)
         urlopen1, _ = make_router(routes1)
         cli.install_or_update_variant(
             "app",
@@ -1694,8 +1718,11 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 out=io.StringIO(),
             )
         self.assertEqual(self.paths.current_link("app").resolve(), v1_dir.resolve())
+        self.assertEqual(
+            self.paths.bin_link("app").resolve(), (v1_dir / "antigravity").resolve()
+        )
 
-        # Successful upgrade swaps to v2 and prunes v1
+        # Successful upgrade swaps to v2 with renamed binary, updates launcher, and prunes v1
         routes2, _ = hub_routes("2.36.0", "2")
         urlopen2, _ = make_router(routes2)
         cli.install_or_update_variant(
@@ -1710,6 +1737,10 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
         )
         v2_dir = self.paths.versions_dir("app") / "2.36.0"
         self.assertEqual(self.paths.current_link("app").resolve(), v2_dir.resolve())
+        self.assertEqual(
+            self.paths.bin_link("app").resolve(), (v2_dir / "antigravity-app").resolve()
+        )
+        self.assertTrue(os.access(v2_dir / "antigravity-app", os.X_OK))
         self.assertFalse(v1_dir.exists())
 
     def test_file_lock_blocks_concurrent_holder_and_succeeds_after_release(self) -> None:
@@ -2003,7 +2034,7 @@ class TestAtomicSwapAndLock(BaseUpdaterTestCase):
                 )
                 self.assertEqual(
                     os.readlink(self.paths.bin_link("app")),
-                    str(self.paths.current_link("app") / "antigravity"),
+                    str(self.paths.current_link("app") / "antigravity-app"),
                 )
                 self.assertEqual(
                     [p.name for p in self.paths.versions_dir("app").iterdir() if ".bak-" in p.name],

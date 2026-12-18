@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 DEFAULT_REPO = "snaplyze/antigravity-fedora"
 
 WAYLAND_FLAGS = (
@@ -131,6 +131,7 @@ class VariantSpec:
     short_name: str
     pretty_name: str
     binary_name: str
+    bundle_binary_names: tuple[str, ...]
     icon_name: str
     wm_class: str
     generic_name: str
@@ -147,6 +148,7 @@ VARIANTS: dict[str, VariantSpec] = {
         short_name="antigravity",
         pretty_name="Antigravity",
         binary_name="antigravity",
+        bundle_binary_names=("antigravity-app", "antigravity"),
         icon_name="antigravity",
         wm_class="Antigravity",
         generic_name="Agentic AI Workspace",
@@ -161,6 +163,7 @@ VARIANTS: dict[str, VariantSpec] = {
         short_name="antigravity-ide",
         pretty_name="Antigravity IDE",
         binary_name="antigravity-ide",
+        bundle_binary_names=("antigravity-ide",),
         icon_name="antigravity-ide",
         wm_class="antigravity-ide",
         generic_name="AI Code Editor",
@@ -1326,6 +1329,26 @@ def extract_tarball(
     return extract_dir / top_dir.name
 
 
+def resolve_bundle_binary(variant_key: str, bundle_dir: Path) -> Path:
+    """Locate and validate the variant executable inside an extracted bundle."""
+    variant = VARIANTS[variant_key]
+    bundle_root = bundle_dir.resolve()
+    for binary_name in variant.bundle_binary_names:
+        candidate = bundle_dir / binary_name
+        if candidate.is_symlink():
+            raise UpdaterError(
+                f"Refusing symlinked binary {binary_name!r} in extracted archive"
+            )
+        if candidate.is_file():
+            if not candidate.resolve().is_relative_to(bundle_root):
+                raise UpdaterError(
+                    f"Binary {binary_name!r} escapes extracted archive directory"
+                )
+            return candidate
+    expected = " or ".join(repr(name) for name in variant.bundle_binary_names)
+    raise UpdaterError(f"Expected binary {expected} not found in extracted archive")
+
+
 def _validate_asar_entry_name(name: Any) -> str:
     if (
         not isinstance(name, str)
@@ -2421,10 +2444,12 @@ def _swap_versioned_bundle(
     extracted_dir: Path,
     paths: Paths,
     *,
+    bundle_binary_name: str | None = None,
     post_swap: Callable[[], Any] | None = None,
     proc_root: Path | None = None,
 ) -> Any:
     variant = VARIANTS[variant_key]
+    link_binary_name = variant.binary_name if bundle_binary_name is None else bundle_binary_name
     versions_dir = paths.versions_dir(variant_key)
     versions_dir.mkdir(parents=True, exist_ok=True)
     target_dir = versions_dir / version
@@ -2448,7 +2473,7 @@ def _swap_versioned_bundle(
         touched_current = True
         atomic_symlink(Path("versions") / version, current_link)
         touched_bin = True
-        atomic_symlink(current_link / variant.binary_name, bin_link)
+        atomic_symlink(current_link / link_binary_name, bin_link)
         if post_swap is not None:
             result = post_swap()
     except BaseException:
@@ -2646,20 +2671,7 @@ def _install_or_update_variant(
 
         extracted_dir = extract_tarball(archive_path, staging_run / "extract")
         archive_path.unlink(missing_ok=True)
-        extracted_root = extracted_dir.resolve()
-        binary_path = extracted_dir / variant.binary_name
-        if binary_path.is_symlink():
-            raise UpdaterError(
-                f"Refusing symlinked binary {variant.binary_name!r} in extracted archive"
-            )
-        if not binary_path.is_file():
-            raise UpdaterError(
-                f"Expected binary {variant.binary_name!r} not found in extracted archive"
-            )
-        if not binary_path.resolve().is_relative_to(extracted_root):
-            raise UpdaterError(
-                f"Binary {variant.binary_name!r} escapes extracted archive directory"
-            )
+        binary_path = resolve_bundle_binary(variant_key, extracted_dir)
         current_mode = (binary_path.stat().st_mode & 0o777) & ~0o022
         os.chmod(binary_path, current_mode | 0o111)
         version_file = extracted_dir / "version.txt"
@@ -2743,6 +2755,7 @@ def _install_or_update_variant(
                 resolved_release.version,
                 extracted_dir,
                 paths,
+                bundle_binary_name=binary_path.name,
                 post_swap=_integrate,
                 proc_root=paths.proc_root,
             )

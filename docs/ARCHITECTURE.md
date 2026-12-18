@@ -70,7 +70,8 @@ The two variants are:
 2. Download the archive into a per-run staging directory.
 3. Verify the checksum when upstream exposes one; otherwise enforce the
    advertised content length.
-4. Extract into staging and validate the expected executable.
+4. Extract into staging and validate the expected executable (`antigravity-app`
+   or legacy `antigravity` for the app; `antigravity-ide` for the IDE).
 5. Install the version into `versions/<version>`.
 6. Atomically swap the `current` symlink and the user launcher symlinks.
 7. Rebuild desktop entries and migrate icons when needed.
