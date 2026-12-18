@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
@@ -31,6 +32,7 @@ if __package__:
         build_hub_tarball,
         build_ide_tarball,
         cli,
+        release_script,
         smoke_test,
         write_stub_cli,
     )
@@ -47,6 +49,7 @@ else:
         build_hub_tarball,
         build_ide_tarball,
         cli,
+        release_script,
         smoke_test,
         write_stub_cli,
     )
@@ -205,10 +208,18 @@ def _has_py_compile(scripts: str) -> bool:
     covered: set[str] = set()
     for line in _non_comment_lines(scripts).splitlines():
         if re.search(r"\bpython3?\s+-m\s+py_compile\b", line):
-            for target in ("antigravity-update", ".github/scripts/upstream-smoke-test.py"):
+            for target in (
+                "antigravity-update",
+                ".github/scripts/upstream-smoke-test.py",
+                ".github/scripts/auto-release.py",
+            ):
                 if target in line:
                     covered.add(target)
-    return covered == {"antigravity-update", ".github/scripts/upstream-smoke-test.py"}
+    return covered == {
+        "antigravity-update",
+        ".github/scripts/upstream-smoke-test.py",
+        ".github/scripts/auto-release.py",
+    }
 
 
 def _has_unittest_discover(scripts: str) -> bool:
@@ -430,14 +441,198 @@ class TestRepoInvariants(unittest.TestCase):
             "docs/assets/banner-light.svg",
             "docs/assets/banner-ru-dark.svg",
             "docs/assets/banner-ru-light.svg",
-            "CHANGELOG.md",
             "AGENTS.md",
+            ".github/scripts/auto-release.py",
             "docs/ARCHITECTURE.md",
             "docs/plan.md",
         ):
             text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
             with self.subTest(path=rel_path):
                 self.assertNotIn(forbidden, text)
+
+
+class TestAutoReleaseScript(unittest.TestCase):
+    def test_normalize_fingerprint_tracks_updater_install_and_ide(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli_src = (
+                "#!/usr/bin/env python3\n"
+                'VERSION = "2.42.0"\n'
+                'print("ok")\n'
+            )
+            (root / "antigravity-update").write_text(cli_src, encoding="utf-8")
+            (root / "install.sh").write_text(
+                "#!/usr/bin/env bash\necho install\n", encoding="utf-8"
+            )
+            fingerprint = release_script.compute_fingerprint(root, "2.10.0")
+            self.assertRegex(fingerprint, r"^[0-9a-f]{64}$")
+            (root / "antigravity-update").write_text(
+                cli_src.replace("2.42.0", "2.42.0.1"), encoding="utf-8"
+            )
+            self.assertEqual(
+                release_script.compute_fingerprint(root, "2.10.0"), fingerprint
+            )
+            self.assertNotEqual(
+                release_script.compute_fingerprint(root, "2.11.0"), fingerprint
+            )
+            (root / "antigravity-update").write_text(cli_src, encoding="utf-8")
+            (root / "install.sh").write_text(
+                "#!/usr/bin/env bash\necho changed\n", encoding="utf-8"
+            )
+            self.assertNotEqual(
+                release_script.compute_fingerprint(root, "2.10.0"), fingerprint
+            )
+            (root / "antigravity-update").write_text(
+                "#!/usr/bin/env python3\n", encoding="utf-8"
+            )
+            with self.assertRaises(release_script.ReleaseAutomationError):
+                release_script.compute_fingerprint(root, "2.10.0")
+
+    def test_choose_release_base_revision_noop_and_drafts(self) -> None:
+        fingerprint = "a" * 64
+        other = "b" * 64
+
+        def rel(tag: str, body: str = "", draft: bool = False) -> dict[str, Any]:
+            return {"tag_name": tag, "body": body, "draft": draft}
+
+        plan = release_script.choose_release("2.42.0", "2.10.0", [], fingerprint)
+        self.assertTrue(plan.build)
+        self.assertEqual(plan.tag, "v2.42.0")
+        self.assertEqual(plan.version, "2.42.0")
+        self.assertEqual(plan.revision, 0)
+        self.assertEqual(plan.title, "Antigravity 2.42.0 (IDE 2.10.0)")
+
+        marker = f"\n<!-- antigravity-fedora-fingerprint: {fingerprint} -->\n"
+        plan = release_script.choose_release(
+            "2.42.0", "2.10.0", [rel("v2.42.0", marker)], fingerprint
+        )
+        self.assertFalse(plan.build)
+        self.assertEqual(plan.tag, "v2.42.0")
+
+        plan = release_script.choose_release(
+            "2.42.0", "2.10.0", [rel("v2.42.0", "no marker")], fingerprint
+        )
+        self.assertTrue(plan.build)
+        self.assertEqual(plan.tag, "v2.42.0.1")
+        self.assertEqual(plan.version, "2.42.0.1")
+        self.assertEqual(plan.revision, 1)
+        self.assertEqual(
+            plan.title, "Antigravity 2.42.0 (IDE 2.10.0) — revision 1"
+        )
+
+        plan = release_script.choose_release(
+            "2.42.0",
+            "2.10.0",
+            [
+                rel("v2.42.0", marker),
+                rel("v2.42.0.1", marker),
+                rel("v2.42.0.2", draft=True),
+            ],
+            fingerprint,
+        )
+        self.assertFalse(plan.build)
+        self.assertEqual(plan.tag, "v2.42.0.1")
+
+        plan = release_script.choose_release(
+            "2.42.0",
+            "2.10.0",
+            [
+                rel("v2.42.0", ""),
+                rel("v2.42.0.1", marker),
+                rel(
+                    "v2.42.0.2",
+                    f"old <!-- antigravity-fedora-fingerprint: {other} -->",
+                ),
+            ],
+            fingerprint,
+        )
+        self.assertTrue(plan.build)
+        self.assertEqual(plan.tag, "v2.42.0.3")
+        self.assertEqual(plan.revision, 3)
+
+        plan = release_script.choose_release(
+            "2.43.0",
+            "2.10.0",
+            [rel("v2.42.0", marker), rel("v2.42.0.4", marker)],
+            fingerprint,
+        )
+        self.assertTrue(plan.build)
+        self.assertEqual(plan.tag, "v2.43.0")
+
+        plan = release_script.choose_release(
+            "2.42.0", "2.10.0", [rel("v2.42.0", marker, draft=True)], fingerprint
+        )
+        self.assertTrue(plan.build)
+        self.assertEqual(plan.tag, "v2.42.0")
+
+        with self.assertRaises(release_script.ReleaseAutomationError):
+            release_script.choose_release("v2.42.0", "2.10.0", [], fingerprint)
+
+    def test_stage_release_stamps_version_hashes_and_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            source = (
+                "#!/usr/bin/env python3\n"
+                'VERSION = "0.1.0"\n'
+                'print("ok")\n'
+            )
+            (root / "antigravity-update").write_text(source, encoding="utf-8")
+            (root / "install.sh").write_text(
+                "#!/usr/bin/env bash\necho install\n", encoding="utf-8"
+            )
+            out = Path(tmp) / "dist"
+            release_script.stage_release(root, "2.42.0.1", out)
+            self.assertEqual(
+                (root / "antigravity-update").read_text(encoding="utf-8"), source
+            )
+            staged_cli = out / "antigravity-update"
+            staged_install = out / "install.sh"
+            staged_text = staged_cli.read_text(encoding="utf-8")
+            self.assertIn('VERSION = "2.42.0.1"', staged_text)
+            self.assertNotIn('VERSION = "0.1.0"', staged_text)
+            compile(staged_text, str(staged_cli), "exec")
+            self.assertEqual(stat.S_IMODE(staged_cli.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(staged_install.stat().st_mode), 0o755)
+            sums = (out / "SHA256SUMS").read_text(encoding="utf-8")
+            self.assertEqual(
+                sums,
+                f"{hashlib.sha256(staged_cli.read_bytes()).hexdigest()}  antigravity-update\n"
+                f"{hashlib.sha256(staged_install.read_bytes()).hexdigest()}  install.sh\n",
+            )
+            self.assertEqual(stat.S_IMODE((out / "SHA256SUMS").stat().st_mode), 0o644)
+            with self.assertRaises(release_script.ReleaseAutomationError):
+                release_script.stage_release(root, "2.42", out)
+
+    def test_render_notes_includes_versions_install_url_and_marker(self) -> None:
+        fingerprint = "c" * 64
+        notes = release_script.render_notes(
+            app_version="2.42.0",
+            ide_version="2.10.0",
+            tag="v2.42.0.1",
+            fingerprint=fingerprint,
+            install_url="https://example.test/releases/latest/download",
+        )
+        self.assertIn("Antigravity 2.42.0", notes)
+        self.assertIn("Antigravity IDE: 2.10.0", notes)
+        self.assertIn("v2.42.0.1", notes)
+        self.assertIn("https://example.test/releases/latest/download/install.sh", notes)
+        self.assertIn(f"<!-- antigravity-fedora-fingerprint: {fingerprint} -->", notes)
+        plan = release_script.choose_release(
+            "2.42.0",
+            "2.10.0",
+            [{"tag_name": "v2.42.0.1", "body": notes, "draft": False}],
+            fingerprint,
+        )
+        self.assertFalse(plan.build)
+        with self.assertRaises(release_script.ReleaseAutomationError):
+            release_script.render_notes(
+                app_version="2.42.0",
+                ide_version="2.10.0",
+                tag="bad",
+                fingerprint=fingerprint,
+                install_url="https://example.test",
+            )
 
 
 class TestWorkflowDefinitions(unittest.TestCase):
@@ -493,31 +688,79 @@ class TestWorkflowDefinitions(unittest.TestCase):
         wf = _load_workflow(RELEASE_WORKFLOW)
         triggers = _workflow_triggers(wf)
 
-        tags = triggers.get("push", {}).get("tags", [])
-        self.assertIn("v[0-9]+.[0-9]+.[0-9]+", tags)
+        schedule = triggers.get("schedule")
+        self.assertIsInstance(schedule, list)
+        self.assertTrue(
+            any(isinstance(entry, dict) and bool(entry.get("cron")) for entry in schedule),
+            "Release workflow must define a cron schedule",
+        )
+        self.assertIn("workflow_dispatch", triggers)
+        push = triggers.get("push") or {}
+        self.assertEqual(push.get("branches"), ["main"])
+        push_paths = push.get("paths") or []
+        for path in (
+            "antigravity-update",
+            "install.sh",
+            ".github/scripts/auto-release.py",
+            ".github/workflows/release.yml",
+        ):
+            self.assertIn(path, push_paths)
+        self.assertNotIn("tags", push)
         self.assertEqual(wf.get("permissions"), {})
+
+        concurrency = wf.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        self.assertIn("release", str(concurrency.get("group", "")))
+        self.assertIs(concurrency.get("cancel-in-progress"), False)
 
         jobs = wf.get("jobs")
         self.assertIsInstance(jobs, dict)
-        self.assertEqual(set(jobs), {"verify", "publish"})
+        self.assertEqual(set(jobs), {"plan", "verify", "publish"})
+        for job in jobs.values():
+            timeout = job.get("timeout-minutes")
+            self.assertIsInstance(timeout, int)
+            self.assertNotIsInstance(timeout, bool)
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 10)
+
+        plan_job = jobs["plan"]
+        self.assertEqual(_effective_job_permissions(wf, plan_job), {"contents": "read"})
+        self.assertEqual(plan_job.get("runs-on"), "ubuntu-latest")
+        plan_outputs = plan_job.get("outputs") or {}
+        for output in (
+            "build",
+            "tag",
+            "version",
+            "revision",
+            "app-version",
+            "ide-version",
+            "fingerprint",
+            "title",
+        ):
+            self.assertIn(output, plan_outputs)
+
+        plan_steps = plan_job["steps"]
+        self.assertEqual(len(_steps_using_action(plan_steps, "actions/checkout")), 1)
+        self.assertEqual(len(_steps_using_action(plan_steps, "actions/setup-python")), 1)
+        plan_run = _non_comment_lines(
+            "\n".join(step["run"] for step in plan_steps if isinstance(step.get("run"), str))
+        )
+        self.assertIn("auto-release.py resolve", plan_run)
+        self.assertIn("auto-release.py plan", plan_run)
+        self.assertIn("gh api", plan_run)
+        self.assertNotIn("gh release create", plan_run)
 
         verify_job = jobs["verify"]
+        self.assertIn("plan", _job_transitive_needs(jobs, "verify"))
         self.assertEqual(_effective_job_permissions(wf, verify_job), {"contents": "read"})
         self.assertEqual(verify_job.get("runs-on"), "ubuntu-latest")
-        verify_timeout = verify_job.get("timeout-minutes")
-        self.assertIsInstance(verify_timeout, int)
-        self.assertNotIsInstance(verify_timeout, bool)
-        self.assertGreater(verify_timeout, 0)
-        self.assertLessEqual(verify_timeout, 10)
-
+        self.assertIn("needs.plan.outputs.build == 'true'", str(verify_job.get("if", "")))
         python_versions = {str(v) for v in verify_job["strategy"]["matrix"]["python-version"]}
         self.assertTrue({"3.10", "3.11", "3.12", "3.13", "3.14"}.issubset(python_versions))
 
         verify_steps = verify_job["steps"]
         verify_checkouts = _steps_using_action(verify_steps, "actions/checkout")
         self.assertEqual(len(verify_checkouts), 1)
-        self.assertEqual((verify_checkouts[0].get("with") or {}).get("fetch-depth"), 0)
-
         verify_pythons = _steps_using_action(verify_steps, "actions/setup-python")
         self.assertEqual(len(verify_pythons), 1)
         verify_py_with = verify_pythons[0].get("with") or {}
@@ -529,45 +772,39 @@ class TestWorkflowDefinitions(unittest.TestCase):
         verify_runs = _non_comment_lines(
             "\n".join(step["run"] for step in verify_steps if isinstance(step.get("run"), str))
         )
-        self.assertRegex(verify_runs, r"\bpip\s+install\b[^\n]*--require-hashes[^\n]*-r\s+requirements-dev\.txt\b")
-        self.assertIn("VERSION", verify_runs)
-        self.assertIn("GITHUB_REF_NAME", verify_runs)
         self.assertRegex(
             verify_runs,
-            r"\^v(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\\\.(?:\[0-9\]|\\d)\+\$",
-            "Release verify job must strictly validate vX.Y.Z tag format",
+            r"\bpip\s+install\b[^\n]*--require-hashes[^\n]*-r\s+requirements-dev\.txt\b",
         )
-        self.assertRegex(verify_runs, r"\bgit\s+merge-base\s+--is-ancestor\b[^\n]*\borigin/main\b")
-        self.assertIn("CHANGELOG.md", verify_runs)
-        self.assertRegex(verify_runs, r"\[0-9\]\{\{?4\}\}?-\[0-9\]\{\{?2\}\}?-\[0-9\]\{\{?2\}\}?")
         self.assertTrue(
             _has_lint_suite(verify_runs) and _has_test_suite(verify_runs),
             "Release verify job must run pre-release lint and test checks",
         )
-        self.assertRegex(
-            verify_runs,
-            r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*\binstall\.sh\b[^\n]*>\s*SHA256SUMS\b",
+        self.assertIn("auto-release.py stage", verify_runs)
+        self.assertIn("sha256sum -c --strict SHA256SUMS", verify_runs)
+        self.assertNotIn("CHANGELOG.md", verify_runs)
+        stage_steps = [
+            step
+            for step in verify_steps
+            if isinstance(step.get("run"), str)
+            and "auto-release.py stage" in step["run"]
+        ]
+        self.assertEqual(len(stage_steps), 1)
+        self.assertEqual(
+            _effective_step_env(wf, verify_job, stage_steps[0]).get("VERSION"),
+            "${{ needs.plan.outputs.version }}",
         )
-        self.assertRegex(verify_runs, r"\bsha256sum\s+-c\s+--strict\s+SHA256SUMS\b")
 
         pub_job = jobs["publish"]
+        self.assertIn("plan", _job_transitive_needs(jobs, "publish"))
         self.assertIn("verify", _job_transitive_needs(jobs, "publish"))
         self.assertEqual(_effective_job_permissions(wf, pub_job), {"contents": "write"})
         self.assertEqual(pub_job.get("runs-on"), "ubuntu-latest")
-        pub_timeout = pub_job.get("timeout-minutes")
-        self.assertIsInstance(pub_timeout, int)
-        self.assertNotIsInstance(pub_timeout, bool)
-        self.assertGreater(pub_timeout, 0)
-        self.assertLessEqual(pub_timeout, 10)
-
-        pub_concurrency = pub_job.get("concurrency")
-        self.assertIsInstance(pub_concurrency, dict)
-        self.assertIn("release", str(pub_concurrency.get("group", "")))
-        self.assertNotIn("github.ref", str(pub_concurrency.get("group", "")))
-        self.assertIs(pub_concurrency.get("cancel-in-progress"), False)
+        self.assertIn("needs.plan.outputs.build == 'true'", str(pub_job.get("if", "")))
 
         pub_steps = pub_job["steps"]
         self.assertTrue(_uses_action(pub_steps, "actions/checkout"))
+        self.assertTrue(_uses_action(pub_steps, "actions/setup-python"))
         publish_matches = [
             (idx, step)
             for idx, step in enumerate(pub_steps)
@@ -577,40 +814,42 @@ class TestWorkflowDefinitions(unittest.TestCase):
         pub_step_idx, publish_step = publish_matches[0]
         pub_env = _effective_step_env(wf, pub_job, publish_step)
         self.assertEqual(pub_env.get("GH_TOKEN"), "${{ secrets.GITHUB_TOKEN }}")
-        self.assertEqual(pub_env.get("TAG"), "${{ github.ref_name }}")
+        self.assertEqual(pub_env.get("GH_REPO"), "${{ github.repository }}")
+        self.assertEqual(pub_env.get("TAG"), "${{ needs.plan.outputs.tag }}")
+        self.assertEqual(pub_env.get("TITLE"), "${{ needs.plan.outputs.title }}")
+        self.assertEqual(pub_env.get("TARGET_SHA"), "${{ github.sha }}")
 
         pub_prior_runs = "\n".join(
             _non_comment_lines(step["run"])
             for step in pub_steps[:pub_step_idx]
             if isinstance(step.get("run"), str)
         )
-        self.assertRegex(
-            pub_prior_runs,
-            r"\bsha256sum\b[^\n]*\bantigravity-update\b[^\n]*\binstall\.sh\b[^\n]*>\s*SHA256SUMS\b",
-            "SHA256SUMS for antigravity-update and install.sh must be generated before gh release create",
-        )
-        self.assertRegex(
-            pub_prior_runs,
-            r"\bsha256sum\s+-c\s+--strict\s+SHA256SUMS\b",
-            "SHA256SUMS must be verified before gh release create",
-        )
+        self.assertIn("auto-release.py stage", pub_prior_runs)
+        self.assertIn("sha256sum -c --strict SHA256SUMS", pub_prior_runs)
+        self.assertIn("auto-release.py notes", pub_prior_runs)
 
         pub_run = _non_comment_lines(publish_step["run"])
         self.assertIn("--draft", pub_run)
-        self.assertIn("--verify-tag", pub_run)
-        self.assertIn("dist/antigravity-update", pub_run)
-        self.assertIn("dist/install.sh", pub_run)
-        self.assertIn("dist/SHA256SUMS", pub_run)
+        self.assertIn("--target", pub_run)
+        self.assertIn("--title", pub_run)
+        self.assertIn("--notes-file", pub_run)
+        self.assertNotIn("--verify-tag", pub_run)
+        self.assertIn("gh release delete", pub_run)
+        for asset in ("dist/antigravity-update", "dist/install.sh", "dist/SHA256SUMS"):
+            self.assertIn(asset, pub_run)
         self.assertIn("gh release view", pub_run)
         self.assertRegex(pub_run, r"\bgh\s+release\s+edit\b[^\n]*--draft=false[^\n]*--latest\b")
+        create_idx = pub_run.index("gh release create")
+        verify_view_idx = pub_run.index("gh release view", create_idx)
+        edit_idx = pub_run.index("gh release edit", verify_view_idx)
         self.assertLess(
-            pub_run.index("gh release create"),
-            pub_run.index("gh release view"),
+            create_idx,
+            verify_view_idx,
             "Draft release assets must be verified after gh release create",
         )
         self.assertLess(
-            pub_run.index("gh release view"),
-            pub_run.index("gh release edit"),
+            verify_view_idx,
+            edit_idx,
             "Draft release must be promoted only after asset verification",
         )
 

@@ -367,8 +367,7 @@ make test      # Полный набор офлайн-тестов unittest
 | --- | --- |
 | [README (English)](README.md) | Основная документация на английском языке. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Компоненты, структура установки, процесс обновления и модель безопасности (EN). |
-| [docs/RELEASING.md](docs/RELEASING.md) | Правила версионирования, проверка тегов и процесс публикации релизов (EN). |
-| [CHANGELOG.md](CHANGELOG.md) | История релизов и заметных изменений (EN). |
+| [docs/RELEASING.md](docs/RELEASING.md) | Автоматическая публикация релизов по версии апстрима, правила ревизий и проверки (EN). |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Настройка окружения, правила коммитов и процесс PR (EN). |
 | [SECURITY.md](SECURITY.md) | Политика сообщения об уязвимостях и область действия (EN). |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Нормы поведения в сообществе (EN). |

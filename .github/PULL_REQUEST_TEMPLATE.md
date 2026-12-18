@@ -26,6 +26,6 @@ make check
 
 - [ ] Tests cover the change, or the change is documentation-only.
 - [ ] `make check` passes locally.
-- [ ] README or CHANGELOG updated for user-facing changes.
+- [ ] README or docs updated for user-facing changes.
 - [ ] No secrets, personal paths, or generated caches are included.
 - [ ] The change is focused and does not contain unrelated formatting churn.

@@ -117,19 +117,23 @@ terminal. Automatic installation is opt-in via
 
 ## Release flow
 
-The release workflow is described in [RELEASING.md](RELEASING.md). In short:
+The automatic release workflow is described in [RELEASING.md](RELEASING.md). In
+short:
 
-1. A semantic version tag (`v[0-9]+.[0-9]+.[0-9]+`) triggers a read-only
-   `verify` matrix across Python `3.10`–`3.14` that installs hash-pinned
-   dependencies (`--require-hashes`), checks `origin/main` ancestry, `VERSION`,
-   and a dated `CHANGELOG.md` entry, runs `make check`, and dry-runs asset
-   staging.
-2. Only after `verify` succeeds does the serialized `publish` job
-   (`contents: write`, `concurrency: release`) stage `antigravity-update`,
-   `install.sh`, and `SHA256SUMS`, upload them to a draft GitHub Release
-   (`--draft --verify-tag`), verify all three assets, and atomically promote the
-   release to `Latest` (`gh release edit --draft=false --latest`).
-3. Remote bootstrapping downloads `install.sh`, `antigravity-update`, and
+1. The workflow runs on a four-hour schedule, `workflow_dispatch`, and pushes
+   to `main` touching runtime release inputs. It resolves the current upstream
+   Antigravity and Antigravity IDE versions and chooses a tag `v<Antigravity>`
+   or a numeric revision `v<Antigravity>.<N>` when the updater payload or IDE
+   version changed while Antigravity stayed the same.
+2. A read-only `verify` matrix across Python `3.10`–`3.14` installs hash-pinned
+   dependencies (`--require-hashes`), runs `make check`, stages
+   `antigravity-update` with `VERSION` stamped to the planned tag, copies
+   `install.sh`, and verifies `SHA256SUMS`.
+3. The serialized `publish` job (`contents: write`) generates release notes with
+   upstream versions and the payload fingerprint, creates a draft GitHub Release,
+   verifies all three assets, and atomically promotes it to `Latest` with
+   `gh release edit --draft=false --latest`.
+4. Remote bootstrapping downloads `install.sh`, `antigravity-update`, and
    `SHA256SUMS` from GitHub Releases (or `ANTIGRAVITY_RELEASE_BASE_URL`), never
    a mutable branch copy.
 
