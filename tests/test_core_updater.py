@@ -244,9 +244,13 @@ class TestUpstreamResolution(BaseUpdaterTestCase):
         )
         self.assertEqual(cli.version_key("v2.9.0"), (2, 9, 0))
         self.assertEqual(cli.version_key("2.10.0"), (2, 10, 0))
-        self.assertGreater(cli.version_key("2.10.0"), cli.version_key("2.9.0"))
+        self.assertEqual(cli.version_key("v2.42.0.1"), (2, 42, 0, 1))
+        self.assertGreater(cli.version_key("2.42.0.1"), cli.version_key("2.42.0"))
+        self.assertGreater(cli.version_key("2.42.0"), cli.version_key("2.9.0"))
         with self.assertRaises(cli.UpdaterError):
             cli.version_key("vv2.9.0")
+        with self.assertRaises(cli.UpdaterError):
+            cli.version_key("2.42.0.1.2")
 
         # self_update also rejects double-v tag names
         target = self.root / "antigravity-update"

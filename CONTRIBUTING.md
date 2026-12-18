@@ -33,7 +33,7 @@ make check
 The individual commands are:
 
 ```bash
-python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py
+python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py .github/scripts/auto-release.py
 ruff check .
 shellcheck -S info install.sh uninstall.sh
 bash -n install.sh uninstall.sh
@@ -61,7 +61,7 @@ Keep the subject imperative and under ~72 characters.
 1. Fork the repository and create a topic branch from `main`.
 2. Add or update tests for behavior changes.
 3. Keep the diff focused; avoid unrelated formatting churn.
-4. Update the README or changelog when user-facing behavior changes.
+4. Update the README or docs when user-facing behavior changes.
 5. Make sure `make check` passes.
 6. Fill in the pull request template and link the related issue.
 
@@ -69,4 +69,4 @@ Small fixes can go straight to a pull request. For larger changes, open an issue
 
 ## Releases
 
-Releases are maintained by the project owner. See [docs/RELEASING.md](docs/RELEASING.md) for the tag and release workflow.
+Releases are published automatically by `.github/workflows/release.yml` from upstream Antigravity versions. See [docs/RELEASING.md](docs/RELEASING.md) for the release workflow and revision rules.

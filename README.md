@@ -367,8 +367,7 @@ make test      # Full offline unittest suite
 | --- | --- |
 | [README (Русский)](README.ru.md) | Russian documentation and quick start. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, install layout, update pipeline, and security model. |
-| [docs/RELEASING.md](docs/RELEASING.md) | Versioning rules, tag verification, and automated release workflow. |
-| [CHANGELOG.md](CHANGELOG.md) | Release history and notable changes. |
+| [docs/RELEASING.md](docs/RELEASING.md) | Upstream-version release automation, revision rules, and verification. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow, commit conventions, and pull request checklist. |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting policy and security scope. |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards and participation guidelines. |

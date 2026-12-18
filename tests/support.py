@@ -31,6 +31,7 @@ README_MD = REPO_ROOT / "README.md"
 README_RU_MD = REPO_ROOT / "README.ru.md"
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 SMOKE_SCRIPT = REPO_ROOT / ".github" / "scripts" / "upstream-smoke-test.py"
+RELEASE_SCRIPT = REPO_ROOT / ".github" / "scripts" / "auto-release.py"
 BASH_BIN = shutil.which("bash") or "/bin/bash"
 
 FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDRfake-png-payload"
@@ -82,8 +83,13 @@ def load_smoke_test_module(module_name: str = "upstream_smoke_test") -> Any:
     return _load_source_module(module_name, SMOKE_SCRIPT)
 
 
+def load_release_script_module(module_name: str = "antigravity_release_script") -> Any:
+    return _load_source_module(module_name, RELEASE_SCRIPT)
+
+
 cli = load_cli_module()
 smoke_test = load_smoke_test_module()
+release_script = load_release_script_module()
 _REAL_BUILD_PARSER = cli.build_parser
 
 

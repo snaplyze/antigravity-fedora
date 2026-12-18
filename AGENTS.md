@@ -6,8 +6,8 @@
 - **Быстрый узкий сигнал:**
   - один тестовый модуль: `python3 -m unittest tests.test_core_updater -v` или `python3 -m unittest discover -s tests -p test_core_updater.py -v` (работает для всех 5 модулей: `test_core_updater.py`, `test_day2_ux.py`, `test_shims_and_transition.py`, `test_uninstall_and_migrations.py`, `test_workflows_and_smoke_test.py`);
   - линтеры и проверка shell-скриптов: `make lint` (`py_compile`, `ruff check .` включая `antigravity-update`, `shellcheck -S info install.sh uninstall.sh`, `bash -n install.sh uninstall.sh`);
-  - проверка байткод-компиляции: `make compile` (`python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py`).
-- **Полные обязательные проверки:** `make check` (точный эквивалент джобов `test` и `lint` в `.github/workflows/ci.yml` и пререлизного гейта в `.github/workflows/release.yml`).
+  - проверка байткод-компиляции: `make compile` (`python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py .github/scripts/auto-release.py`).
+- **Полные обязательные проверки:** `make check` (точный эквивалент джобов `test` и `lint` в `.github/workflows/ci.yml` и шага `make check` в `.github/workflows/release.yml`).
 - **Продуктовые инварианты и ограничения:**
   - `antigravity-update` — однофайловый Python 3.10+ CLI строго на стандартной библиотеке (включая безопасную потоковую распаковку через `tarfile`, без внешнего `tar`; зависимости из `requirements-dev.txt` — только для dev/CI); shell-обёртки (`install.sh`, `uninstall.sh`) используют только `bash`, `python3`, `curl`, `sha256sum`, `stat`.
   - Обычная установка и обновление никогда не требуют `root`/`sudo` и не используют `rpm-ostree`. `sudo` допустим только для опциональной миграции/очистки устаревших установок в `/opt`, с предварительным показом точных команд и никогда в non-TTY (даже с `--yes`).
@@ -16,7 +16,7 @@
 - **Неочевидные соглашения и ловушки:**
   - Все `unittest`-тесты строго офлайн (сеть мокается, рабочая копия не модифицируется — `test_read_only_workspace_guarantee` сверяет снимок дерева файлов до и после).
   - `tests/test_workflows_and_smoke_test.py` проверяет семантику `.github/workflows/{ci,release,upstream-smoke-test}.yml`, `pyproject.toml`, `Makefile`, исполняемый бит `.github/scripts/upstream-smoke-test.py` и сквозной прогон обоих шимов с `SHA256SUMS`.
-  - Релизы привязаны к тегам: тег `vX.Y.Z` обязан совпадать с константой `VERSION` в `antigravity-update`; опубликованные теги и ассеты неизменяемы.
+  - Релизы публикуются автоматически по версии апстрима (`.github/workflows/release.yml`): plan-джоба берёт версии Antigravity Hub и IDE, выбирает тег `v<версия Antigravity>` или ревизию `v<версия Antigravity>.<N>` по fingerprint ассетов и версии IDE, verify-матрица 3.10–3.14 гоняет `make check`, а publish-джоба штампует `VERSION` в `antigravity-update`, проверяет `SHA256SUMS` и публикует draft-first `latest`. Ручные бампы `VERSION`/`CHANGELOG` и пуш тегов не используются; опубликованные теги и ассеты неизменяемы.
   - Коммиты — в формате Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `ci:`, `refactor:`, `chore:`); в `main` включён только squash-merge.
   - Ресурсные цели: минимум `500 MiB` свободного места перед загрузкой апстрим-архива (`MIN_FREE_BYTES`); таймауты CI-джобов — `10` мин (`ci.yml`, `release.yml`) и `15` мин (`codeql.yml`, `upstream-smoke-test.yml`).
 - **Место плана:** `docs/plan.md`.

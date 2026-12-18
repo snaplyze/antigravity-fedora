@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.2.3"
+VERSION = "2.42.0"
 DEFAULT_REPO = "snaplyze/antigravity-fedora"
 
 WAYLAND_FLAGS = (
@@ -49,6 +49,9 @@ WAYLAND_FLAGS = (
 )
 
 VERSION_RE = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
+RELEASE_VERSION_RE = re.compile(
+    r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:\.[0-9]{1,9})?"
+)
 EXEC_ID_RE = re.compile(r"[0-9]{1,32}")
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 RELEASE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -406,7 +409,7 @@ def resolve_arch(machine: str | None = None) -> tuple[str, str]:
 
 def version_key(version: str) -> tuple[int, ...]:
     cleaned = version.strip().removeprefix("v")
-    if not VERSION_RE.fullmatch(cleaned):
+    if not RELEASE_VERSION_RE.fullmatch(cleaned):
         raise UpdaterError(f"Invalid version string: {version!r}")
     return tuple(int(part) for part in cleaned.split("."))
 

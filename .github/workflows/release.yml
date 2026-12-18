@@ -1,15 +1,78 @@
 name: Release
 
 on:
+  schedule:
+    - cron: "17 */4 * * *"
+  workflow_dispatch:
   push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+    branches:
+      - main
+    paths:
+      - antigravity-update
+      - install.sh
+      - .github/scripts/auto-release.py
+      - .github/workflows/release.yml
 
 permissions: {}
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    name: Plan release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      revision: ${{ steps.plan.outputs.revision }}
+      app-version: ${{ steps.plan.outputs.app-version }}
+      ide-version: ${{ steps.plan.outputs.ide-version }}
+      fingerprint: ${{ steps.plan.outputs.fingerprint }}
+      title: ${{ steps.plan.outputs.title }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Resolve upstream versions
+        id: resolve
+        run: python3 .github/scripts/auto-release.py resolve >> "$GITHUB_OUTPUT"
+
+      - name: List existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+
+      - name: Plan release
+        id: plan
+        env:
+          APP_VERSION: ${{ steps.resolve.outputs.app-version }}
+          IDE_VERSION: ${{ steps.resolve.outputs.ide-version }}
+        run: |
+          python3 .github/scripts/auto-release.py plan \
+            --app-version "$APP_VERSION" \
+            --ide-version "$IDE_VERSION" \
+            --releases "$RUNNER_TEMP/releases.json" >> "$GITHUB_OUTPUT"
+
   verify:
     name: Verify (Python ${{ matrix.python-version }})
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -22,7 +85,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
@@ -37,99 +99,98 @@ jobs:
       - name: Install development tools
         run: python -m pip install --require-hashes -r requirements-dev.txt
 
-      - name: Validate tag, ancestry, CLI version, and changelog
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag: $tag (expected vX.Y.Z)" >&2
-            exit 1
-          fi
-          if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
-            git fetch --no-tags origin main
-          fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
-            echo "Release commit ${GITHUB_SHA} is not an ancestor of refs/remotes/origin/main" >&2
-            exit 1
-          fi
-          python - "$tag" <<'PY'
-          import importlib.machinery
-          import importlib.util
-          import re
-          import sys
-          from pathlib import Path
-
-          tag = sys.argv[1]
-          expected = tag.removeprefix("v")
-          loader = importlib.machinery.SourceFileLoader("antigravity_update", "antigravity-update")
-          spec = importlib.util.spec_from_loader("antigravity_update", loader)
-          assert spec is not None
-          mod = importlib.util.module_from_spec(spec)
-          sys.modules["antigravity_update"] = mod
-          loader.exec_module(mod)
-
-          if mod.VERSION != expected:
-              sys.exit(f"Tag {tag} does not match antigravity-update VERSION={mod.VERSION!r}")
-
-          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          pattern = rf"^## \[{re.escape(expected)}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$"
-          if not re.search(pattern, changelog, flags=re.MULTILINE):
-              sys.exit(
-                  f"CHANGELOG.md is missing a dated release section matching '## [{expected}] - YYYY-MM-DD'"
-              )
-
-          print(f"Verified tag {tag} matches VERSION={mod.VERSION} and CHANGELOG.md")
-          PY
-
       - name: Run pre-release checks
         run: make check PYTHON=python
 
-      - name: Dry-run asset staging and SHA256SUMS
+      - name: Stage and verify release assets
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          mkdir -p dist
-          install -m 0755 antigravity-update dist/antigravity-update
-          install -m 0755 install.sh dist/install.sh
-          (cd dist && sha256sum antigravity-update install.sh > SHA256SUMS)
+          set -euo pipefail
+          rm -rf dist
+          python3 .github/scripts/auto-release.py stage --version "$VERSION" --out-dir dist
+          test "$(python3 dist/antigravity-update --version)" = "antigravity-update $VERSION"
           (cd dist && sha256sum -c --strict SHA256SUMS)
 
   publish:
     name: Publish release
-    needs: verify
+    needs:
+      - plan
+      - verify
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-    concurrency:
-      group: release
-      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Stage assets and generate SHA256SUMS
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Stage and verify release assets
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          mkdir -p dist
-          install -m 0755 antigravity-update dist/antigravity-update
-          install -m 0755 install.sh dist/install.sh
-          (cd dist && sha256sum antigravity-update install.sh > SHA256SUMS)
+          set -euo pipefail
+          rm -rf dist
+          python3 .github/scripts/auto-release.py stage --version "$VERSION" --out-dir dist
+          test "$(python3 dist/antigravity-update --version)" = "antigravity-update $VERSION"
           (cd dist && sha256sum -c --strict SHA256SUMS)
+
+      - name: Generate release notes
+        env:
+          APP_VERSION: ${{ needs.plan.outputs.app-version }}
+          IDE_VERSION: ${{ needs.plan.outputs.ide-version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
+          NOTES_PATH: ${{ runner.temp }}/release-notes.md
+        run: |
+          python3 .github/scripts/auto-release.py notes \
+            --app-version "$APP_VERSION" \
+            --ide-version "$IDE_VERSION" \
+            --tag "$TAG" \
+            --fingerprint "$FINGERPRINT" \
+            --out "$NOTES_PATH"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          TITLE: ${{ needs.plan.outputs.title }}
+          NOTES_PATH: ${{ runner.temp }}/release-notes.md
+          TARGET_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          err_file=$(mktemp)
+          trap 'rm -f "$err_file"' EXIT
+          if is_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>"$err_file")"; then
+            if [[ "$is_draft" == "true" ]]; then
+              echo "Deleting stale draft release $TAG"
+              gh release delete "$TAG" --yes
+            else
+              echo "Release $TAG is already published; refusing to overwrite it" >&2
+              exit 1
+            fi
+          elif ! grep -qi 'release not found' "$err_file"; then
+            echo "Failed to query release $TAG:" >&2
+            cat "$err_file" >&2
+            exit 1
+          fi
           gh release create "$TAG" \
             dist/antigravity-update \
             dist/install.sh \
             dist/SHA256SUMS \
             --draft \
-            --title "$TAG" \
-            --generate-notes \
-            --verify-tag
-
+            --target "$TARGET_SHA" \
+            --title "$TITLE" \
+            --notes-file "$NOTES_PATH"
           expected="SHA256SUMS,antigravity-update,install.sh"
           uploaded=""
           for _ in 1 2 3 4 5; do
@@ -138,10 +199,9 @@ jobs:
             fi
             sleep 2
           done
-
           if [[ "$uploaded" != "$expected" ]]; then
             echo "Unexpected assets on draft release ${TAG}: got '${uploaded}', expected '${expected}'" >&2
             exit 1
           fi
-
           gh release edit "$TAG" --draft=false --latest
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "false"
