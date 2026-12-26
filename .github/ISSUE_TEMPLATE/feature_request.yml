@@ -4,6 +4,12 @@ title: "[Feature]: "
 labels:
   - enhancement
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Project tasks, plans, audits, and hypotheses are tracked in GitHub Issues.
+        Please do not add local planning files to the repository.
+
   - type: textarea
     id: problem
     attributes:
