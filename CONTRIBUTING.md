@@ -10,9 +10,9 @@ By participating, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues) is the single registry for tasks, audits, ideas, hypotheses, priorities, and progress. Do not add local plans, audits, TODO lists, roadmaps, coverage matrices, or progress journals to the repository; keep repository docs evergreen (`README.md`, `README.ru.md`, `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/RELEASING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`).
 
-- Use GitHub issue types (`Task`, `Bug`, `Feature`) and existing labels (`bug`, `enhancement`, `documentation`, `dependencies`, `python`, `github-actions`; `upstream-breakage` is managed by the smoke-test workflow).
+- Use GitHub issue types (`Task`, `Bug`, `Feature`) and existing labels: standard GitHub labels (`bug`, `enhancement`, `documentation`, `question`, `duplicate`, `invalid`, `wontfix`, `good first issue`, `help wanted`, `accessibility`) and project labels (`dependencies`, `python`, `github-actions`; `upstream-breakage` is managed by the smoke-test workflow).
 - Record priority as `Priority: P1/P2/P3` in the issue body, and mark `idea`, `hypothesis`, or `BLOCKED: <condition>` in the body or a comment when no dedicated label is configured. Express dependencies with `blocked-by`/`blocking` or a dependency line in the issue body.
-- Milestones describe stage outcomes; due dates are set only by the owner. Closing a milestone or changing labels does not trigger a release: `.github/workflows/release.yml` runs on schedule, `workflow_dispatch`, and pushes to `main` touching release inputs (see [docs/RELEASING.md](docs/RELEASING.md)). A scheduled upstream smoke-test failure creates, updates, or closes an issue labeled `upstream-breakage`.
+- Milestones describe stage outcomes; due dates are set only by the owner. Closing a milestone or changing labels does not trigger a release: `.github/workflows/release.yml` runs on schedule, `workflow_dispatch`, and pushes to `main` touching release inputs (see [docs/RELEASING.md](docs/RELEASING.md)). A scheduled upstream smoke-test failure creates or updates an issue labeled `upstream-breakage`, and the next successful scheduled run closes it.
 - Link pull requests to a tracker issue and use `Closes #N` only when acceptance criteria are fully met.
 
 ## Requirements

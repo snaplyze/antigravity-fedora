@@ -377,7 +377,7 @@ make test      # Full offline unittest suite
 
 ## Contributing and License
 
-Contributions are welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md) and follow the [Code of Conduct](CODE_OF_CONDUCT.md). Project tasks, plans, and audits are tracked in [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues); repository docs are limited to the evergreen documents listed above.
+Contributions are welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md) and follow the [Code of Conduct](CODE_OF_CONDUCT.md). Project tasks, plans, and audits are tracked in [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues); repository docs are evergreen, and legacy planning files are frozen and removed once no longer referenced.
 
 Released under the [MIT License](LICENSE). The upstream Antigravity binaries installed by this tool are proprietary and subject to Google's terms.
 

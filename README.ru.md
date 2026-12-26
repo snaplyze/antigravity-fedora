@@ -377,7 +377,7 @@ make test      # Полный набор офлайн-тестов unittest
 
 ## Участие и лицензия
 
-Вклад в проект приветствуется — ознакомьтесь с [CONTRIBUTING.md](CONTRIBUTING.md) и правилами [Code of Conduct](CODE_OF_CONDUCT.md). Задачи, планы и аудиты проекта ведутся в [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues); в репозитории остаются только вечные документы из списка выше.
+Вклад в проект приветствуется — ознакомьтесь с [CONTRIBUTING.md](CONTRIBUTING.md) и правилами [Code of Conduct](CODE_OF_CONDUCT.md). Задачи, планы и аудиты проекта ведутся в [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues); в репозитории остаются вечные документы, а устаревшие плановые файлы заморожены и удаляются после снятия зависимостей.
 
 Проект распространяется под лицензией [MIT License](LICENSE). Проприетарные бинарные файлы Antigravity, устанавливаемые инструментом, регулируются условиями Google.
 

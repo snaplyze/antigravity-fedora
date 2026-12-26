@@ -18,14 +18,14 @@ The tracked repository is intentionally small (`git ls-files`):
 
 | Path | Purpose |
 | --- | --- |
-| `antigravity-update` | Single-file Python 3.10+ CLI (`install`, `update`, `check`, `status`, `self-update`, `timer`, `config`, `uninstall`, `background-check`, `notify-wait`). |
+| `antigravity-update` | Single-file Python 3.10+ CLI (`install`, `update`, `check`, `status`, `self-update`, `timer`, `config`, `uninstall`, `background-check`, `notify-wait`, `launch-update`). |
 | `install.sh`, `uninstall.sh` | Bootstrap shell shims. |
 | `.github/scripts/auto-release.py` | Upstream version resolution and release planning/staging. |
 | `.github/scripts/upstream-smoke-test.py` | Scheduled upstream release/archive smoke checks. |
 | `.github/workflows/` | `ci.yml`, `codeql.yml`, `release.yml`, `upstream-smoke-test.yml`. |
 | `.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md` | Issue and pull-request templates. |
-| `tests/` | Offline unittest suite: `support.py` plus five test modules (`test_core_updater.py`, `test_day2_ux.py`, `test_shims_and_transition.py`, `test_uninstall_and_migrations.py`, `test_workflows_and_smoke_test.py`). |
-| `docs/` | `ARCHITECTURE.md`, `RELEASING.md`, and banner assets under `docs/assets/`. |
+| `tests/` | Offline unittest suite: `__init__.py`, `support.py`, and five test modules (`test_core_updater.py`, `test_day2_ux.py`, `test_shims_and_transition.py`, `test_uninstall_and_migrations.py`, `test_workflows_and_smoke_test.py`). |
+| `docs/` | `ARCHITECTURE.md`, `RELEASING.md`, banner assets under `docs/assets/`, and the frozen legacy `docs/plan.md` (pending removal in #51). |
 | Root docs | `README.md`, `README.ru.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `LICENSE`. |
 | Build/config | `Makefile`, `pyproject.toml`, `requirements-{dev,test,lint}.txt`, `.editorconfig`, `.gitattributes`, `.gitignore`. |
 | GitHub config | `.github/CODEOWNERS`, `.github/dependabot.yml`. |
