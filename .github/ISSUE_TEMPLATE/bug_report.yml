@@ -9,6 +9,7 @@ body:
       value: |
         Thanks for taking the time to report a problem. Please include enough detail to reproduce it.
         Do not include secrets, tokens, or private file contents.
+        Project tasks, plans, and audits live in GitHub Issues, not in repository files.
 
   - type: textarea
     id: description

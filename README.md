@@ -371,12 +371,13 @@ make test      # Full offline unittest suite
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow, commit conventions, and pull request checklist. |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting policy and security scope. |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards and participation guidelines. |
+| [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues) | Task tracker for plans, audits, ideas, hypotheses, and bug reports. |
 
 ---
 
 ## Contributing and License
 
-Contributions are welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md) and follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributions are welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md) and follow the [Code of Conduct](CODE_OF_CONDUCT.md). Project tasks, plans, and audits are tracked in [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues); repository docs are limited to the evergreen documents listed above.
 
 Released under the [MIT License](LICENSE). The upstream Antigravity binaries installed by this tool are proprietary and subject to Google's terms.
 

@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Questions and ideas
+  - name: Questions and usage help
     url: https://github.com/snaplyze/antigravity-fedora/discussions
-    about: Ask usage questions, share setups, or discuss an idea before opening an issue.
+    about: Ask usage questions or share setups. Tasks, plans, audits, and hypotheses are tracked in issues.
   - name: Report a security vulnerability
     url: https://github.com/snaplyze/antigravity-fedora/security/advisories/new
     about: Please report vulnerabilities privately, not in a public issue.

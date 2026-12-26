@@ -4,7 +4,8 @@ Releases are automated and driven by upstream Antigravity versions. The
 `.github/workflows/release.yml` workflow runs every four hours, on
 `workflow_dispatch`, and on pushes to `main` that touch runtime release inputs
 (`antigravity-update`, `install.sh`, `.github/scripts/auto-release.py`, or the
-workflow itself).
+workflow itself). Closing a milestone, changing labels, or editing issues does
+not trigger a release; only these workflow triggers do.
 
 ## Versioning
 

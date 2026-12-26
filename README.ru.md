@@ -371,12 +371,13 @@ make test      # Полный набор офлайн-тестов unittest
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Настройка окружения, правила коммитов и процесс PR (EN). |
 | [SECURITY.md](SECURITY.md) | Политика сообщения об уязвимостях и область действия (EN). |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Нормы поведения в сообществе (EN). |
+| [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues) | Трекер задач: планы, аудиты, идеи, гипотезы и сообщения об ошибках. |
 
 ---
 
 ## Участие и лицензия
 
-Вклад в проект приветствуется — ознакомьтесь с [CONTRIBUTING.md](CONTRIBUTING.md) и правилами [Code of Conduct](CODE_OF_CONDUCT.md).
+Вклад в проект приветствуется — ознакомьтесь с [CONTRIBUTING.md](CONTRIBUTING.md) и правилами [Code of Conduct](CODE_OF_CONDUCT.md). Задачи, планы и аудиты проекта ведутся в [GitHub Issues](https://github.com/snaplyze/antigravity-fedora/issues); в репозитории остаются только вечные документы из списка выше.
 
 Проект распространяется под лицензией [MIT License](LICENSE). Проприетарные бинарные файлы Antigravity, устанавливаемые инструментом, регулируются условиями Google.
 
