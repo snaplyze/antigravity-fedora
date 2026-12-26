@@ -58,7 +58,16 @@ RELEASE_WORKFLOW = WORKFLOWS_DIR / "release.yml"
 SMOKE_WORKFLOW = WORKFLOWS_DIR / "upstream-smoke-test.yml"
 CI_WORKFLOW = WORKFLOWS_DIR / "ci.yml"
 CODEQL_WORKFLOW = WORKFLOWS_DIR / "codeql.yml"
-ALL_WORKFLOWS = (CI_WORKFLOW, CODEQL_WORKFLOW, RELEASE_WORKFLOW, SMOKE_WORKFLOW)
+PAGES_WORKFLOW = WORKFLOWS_DIR / "pages.yml"
+ALL_WORKFLOWS = (
+    CI_WORKFLOW,
+    CODEQL_WORKFLOW,
+    PAGES_WORKFLOW,
+    RELEASE_WORKFLOW,
+    SMOKE_WORKFLOW,
+)
+SITE_DIR = REPO_ROOT / "site"
+BUILD_SITE_SCRIPT = REPO_ROOT / ".github" / "scripts" / "build-site.py"
 DEPENDABOT_CONFIG = REPO_ROOT / ".github" / "dependabot.yml"
 REQUIREMENTS_DEV = REPO_ROOT / "requirements-dev.txt"
 REQUIREMENTS_TEST = REPO_ROOT / "requirements-test.txt"
@@ -205,21 +214,19 @@ def _runs_tool_on_shims(scripts: str, tool_pattern: str) -> bool:
 
 
 def _has_py_compile(scripts: str) -> bool:
-    covered: set[str] = set()
-    for line in _non_comment_lines(scripts).splitlines():
-        if re.search(r"\bpython3?\s+-m\s+py_compile\b", line):
-            for target in (
-                "antigravity-update",
-                ".github/scripts/upstream-smoke-test.py",
-                ".github/scripts/auto-release.py",
-            ):
-                if target in line:
-                    covered.add(target)
-    return covered == {
+    expected = {
         "antigravity-update",
         ".github/scripts/upstream-smoke-test.py",
         ".github/scripts/auto-release.py",
+        ".github/scripts/build-site.py",
     }
+    covered: set[str] = set()
+    for line in _non_comment_lines(scripts).splitlines():
+        if re.search(r"\bpython3?\s+-m\s+py_compile\b", line):
+            for target in expected:
+                if target in line:
+                    covered.add(target)
+    return covered == expected
 
 
 def _has_unittest_discover(scripts: str) -> bool:
@@ -437,14 +444,13 @@ class TestRepoInvariants(unittest.TestCase):
             "uninstall.sh",
             "README.md",
             "README.ru.md",
-            "docs/assets/banner-dark.svg",
-            "docs/assets/banner-light.svg",
-            "docs/assets/banner-ru-dark.svg",
-            "docs/assets/banner-ru-light.svg",
+            "site/index.html.in",
+            "site/app.js",
+            "site/styles.css",
+            ".github/scripts/build-site.py",
             "AGENTS.md",
             ".github/scripts/auto-release.py",
             "docs/ARCHITECTURE.md",
-            "docs/plan.md",
         ):
             text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
             with self.subTest(path=rel_path):
@@ -1107,6 +1113,173 @@ class TestWorkflowDefinitions(unittest.TestCase):
                     self.assertIsInstance(group_cfg, dict)
                     all_update_types.update(group_cfg.get("update-types") or [])
                 self.assertTrue({"minor", "patch"}.issubset(all_update_types))
+
+    def test_pages_workflow_structure_and_permissions(self) -> None:
+        wf = _load_workflow(PAGES_WORKFLOW)
+        triggers = _workflow_triggers(wf)
+        self.assertIn("push", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertIn("workflow_run", triggers)
+        self.assertEqual(wf.get("permissions"), {})
+
+        concurrency = wf.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        self.assertIs(concurrency.get("cancel-in-progress"), False)
+
+        jobs = wf["jobs"]
+        build_job = jobs["build"]
+        deploy_job = jobs["deploy"]
+        for job_name, job in (("build", build_job), ("deploy", deploy_job)):
+            self.assertEqual(job.get("runs-on"), "ubuntu-latest", job_name)
+            timeout = job.get("timeout-minutes")
+            self.assertIsInstance(timeout, int, job_name)
+            self.assertNotIsInstance(timeout, bool, job_name)
+            self.assertGreater(timeout, 0, job_name)
+            self.assertLessEqual(timeout, 10, job_name)
+        self.assertEqual(_effective_job_permissions(wf, build_job), {"contents": "read"})
+        self.assertIn("head_branch == 'main'", str(build_job.get("if", "")))
+        self.assertEqual(
+            _effective_job_permissions(wf, deploy_job),
+            {"pages": "write", "id-token": "write"},
+        )
+        self.assertEqual(deploy_job.get("needs"), "build")
+        self.assertEqual((deploy_job.get("environment") or {}).get("name"), "github-pages")
+        self.assertTrue(_uses_action(build_job["steps"], "actions/checkout"))
+        self.assertTrue(_uses_action(build_job["steps"], "actions/setup-python"))
+        self.assertTrue(_uses_action(build_job["steps"], "actions/upload-pages-artifact"))
+        self.assertTrue(_uses_action(deploy_job["steps"], "actions/deploy-pages"))
+
+    def test_site_build_and_assets_are_valid(self) -> None:
+        import importlib.util
+        import urllib.request
+
+        spec = importlib.util.spec_from_file_location("build_site_mod", BUILD_SITE_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        build_site_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build_site_mod)
+
+        # Revision tag keeps upstream app version from title rather than revision number
+        self.assertEqual(
+            build_site_mod.parse_release_metadata(
+                {
+                    "tag_name": "v2.43.1.1",
+                    "name": "Antigravity 2.43.1 (IDE 2.10.0) — revision 1",
+                }
+            ),
+            ("v2.43.1.1", "2.43.1", "2.10.0"),
+        )
+
+        # Redirect handler blocks HTTPS->HTTP downgrade and strips Authorization cross-origin
+        handler = build_site_mod._HttpsOnlyRedirectHandler()
+        orig_req = urllib.request.Request(
+            "https://api.github.com/repos/snaplyze/antigravity-fedora/releases/latest",
+            headers={"Authorization": "Bearer secret"},
+        )
+        with self.assertRaises(ValueError):
+            handler.redirect_request(orig_req, None, 302, "Found", {}, "http://evil.example/x")
+        cross_req = handler.redirect_request(
+            orig_req, None, 302, "Found", {}, "https://other.example/x"
+        )
+        assert cross_req is not None
+        self.assertNotIn("authorization", {k.lower() for k in cross_req.headers})
+        self.assertNotIn("authorization", {k.lower() for k in cross_req.unredirected_hdrs})
+
+        # Input validation rejects invalid repo, userinfo/control/placeholder pages URL, and symlink out_dir
+        with self.assertRaises(ValueError):
+            build_site_mod._validate_repo("../bad")
+        for bad_url in (
+            "http://snaplyze.github.io/antigravity-fedora",
+            "https://user:pass@snaplyze.github.io/antigravity-fedora",
+            "https://snaplyze.github.io/@APP_VERSION@",
+            "https://snaplyze.github.io/antigravity-fedora\n",
+        ):
+            with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
+                build_site_mod._validate_pages_url(bad_url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_dir = tmp_path / "real"
+            target_dir.mkdir()
+            link_dir = tmp_path / "link"
+            link_dir.symlink_to(target_dir)
+            with self.assertRaises(ValueError):
+                build_site_mod.build_site(
+                    site_dir=SITE_DIR,
+                    out_dir=link_dir,
+                    repo="snaplyze/antigravity-fedora",
+                    pages_url="https://snaplyze.github.io/antigravity-fedora",
+                    release_tag="v2.43.1",
+                    app_version="2.43.1",
+                    ide_version="2.10.0",
+                )
+
+            bad_site = tmp_path / "bad_site"
+            bad_site.mkdir()
+            (bad_site / "index.html.in").write_text("hello @UNKNOWN@", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_site_mod.build_site(
+                    site_dir=bad_site,
+                    out_dir=tmp_path / "bad_out",
+                    repo="snaplyze/antigravity-fedora",
+                    pages_url="https://snaplyze.github.io/antigravity-fedora",
+                    release_tag="v2.43.1",
+                    app_version="2.43.1",
+                    ide_version="2.10.0",
+                )
+
+            release_json = tmp_path / "release.json"
+            release_json.write_text(
+                json.dumps(
+                    {
+                        "tag_name": "v2.43.1",
+                        "name": "Antigravity 2.43.1 (IDE 2.10.0)",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = tmp_path / "_site"
+            proc = subprocess.run(
+                [
+                    "python3",
+                    str(BUILD_SITE_SCRIPT),
+                    "--site-dir",
+                    str(SITE_DIR),
+                    "--out-dir",
+                    str(out_dir),
+                    "--repo",
+                    "snaplyze/antigravity-fedora",
+                    "--release-json",
+                    str(release_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("tag=v2.43.1", proc.stdout)
+            index_html = (out_dir / "index.html").read_text(encoding="utf-8")
+            self.assertNotRegex(index_html, r"@[A-Z0-9_]+@")
+            self.assertIn("v2.43.1", index_html)
+            self.assertIn("App 2.43.1", index_html)
+            self.assertIn("IDE 2.10.0", index_html)
+            self.assertNotIn("index.html.in", [p.name for p in out_dir.iterdir()])
+            self.assertTrue((out_dir / "styles.css").is_file())
+            self.assertTrue((out_dir / "app.js").is_file())
+            import xml.etree.ElementTree as ET
+
+            favicon_path = out_dir / "assets" / "favicon.svg"
+            root = ET.parse(favicon_path).getroot()
+            self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+            for elem in root.iter():
+                local_tag = elem.tag.rsplit("}", 1)[-1].lower()
+                self.assertIn(local_tag, {"svg", "image"}, f"Unexpected tag in favicon.svg: {local_tag}")
+                for attr, val in elem.attrib.items():
+                    local_attr = attr.rsplit("}", 1)[-1].lower()
+                    self.assertFalse(local_attr.startswith("on"), f"Inline handler in favicon.svg: {attr}")
+                    if local_attr == "href":
+                        self.assertTrue(
+                            val.startswith("data:image/png;base64,"),
+                            "favicon.svg image href must be an embedded PNG data URI",
+                        )
 
 
 class TestReleaseChecksumRoundTrip(ShimTestCase):

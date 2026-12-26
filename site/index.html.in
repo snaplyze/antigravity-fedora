@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Antigravity for Fedora — Zero-sudo Installer &amp; Atomic Updater</title>
+  <meta name="description" content="Unofficial user-local installer and atomic updater for Antigravity and Antigravity IDE on Fedora Workstation and Fedora Atomic desktops (x86_64 and aarch64).">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <script>
+    (function () {
+      var r = document.documentElement;
+      r.classList.add('js');
+      try {
+        var t = localStorage.getItem('agf-theme');
+        if (t === 'light' || t === 'dark') {
+          r.setAttribute('data-theme', t);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body
+  data-release-tag="@RELEASE_TAG@"
+  data-app-version="@APP_VERSION@"
+  data-ide-version="@IDE_VERSION@"
+  data-pages-url="@PAGES_URL@"
+  data-repo="@REPO@">
+  <a class="skip-link" href="#main" data-i18n="skip">Skip to main content</a>
+  <div class="sr-only" role="status" aria-live="polite" id="live-status"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="@PAGES_URL@/">
+        <img class="brand-mark" src="assets/favicon.svg" width="36" height="36" alt="">
+        <span class="brand-name">antigravity-fedora</span>
+      </a>
+
+      <div class="topbar-actions">
+        <a class="release-pill" href="https://github.com/@REPO@/releases/latest">
+          <span class="release-dot" aria-hidden="true"></span>
+          <span>@RELEASE_TAG@</span>
+        </a>
+
+        <div class="control-group js-only" role="group" aria-label="Language" data-i18n-aria="langGroup">
+          <button type="button" class="control-btn" data-lang="en" aria-pressed="true">EN</button>
+          <button type="button" class="control-btn" data-lang="ru" aria-pressed="false">RU</button>
+        </div>
+
+        <button type="button" class="topbar-link js-only" id="theme-toggle">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M12 3v18"/>
+            <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/>
+          </svg>
+          <span class="sr-only" data-i18n="themePrefix">Theme: </span>
+          <span id="theme-label" data-i18n="themeSystem">Auto</span>
+        </button>
+
+        <a class="topbar-link" href="https://github.com/@REPO@">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+            <path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.09.68-.22.68-.49 0-.24-.01-1.05-.01-1.9-2.78.62-3.37-1.21-3.37-1.21-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.67.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.72 0 0 .84-.28 2.75 1.05A9.35 9.35 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.46.1 2.72.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="hero-kicker" data-i18n="heroKicker">User-local installer for Fedora Workstation &amp; Atomic</p>
+          <h1 class="hero-title" id="hero-title" data-i18n="heroTitle">Antigravity for Fedora</h1>
+          <p class="hero-lead" data-i18n="heroLead">
+            Unofficial zero-sudo installer and atomic updater for Antigravity and Antigravity IDE. Everything lives inside ~/.local and ~/.config — no RPMs, no rpm-ostree layering, and no reboots.
+          </p>
+
+          <dl class="facts-strip">
+            <div class="fact-item">
+              <dt class="fact-label" data-i18n="factPlatformsLabel">Platforms</dt>
+              <dd class="fact-value">Workstation &amp; Atomic · x86_64 / aarch64</dd>
+            </div>
+            <div class="fact-item">
+              <dt class="fact-label" data-i18n="factVersionsLabel">Latest upstream</dt>
+              <dd class="fact-value">App @APP_VERSION@ · IDE @IDE_VERSION@</dd>
+            </div>
+            <div class="fact-item">
+              <dt class="fact-label" data-i18n="factTrustLabel">Verification</dt>
+              <dd class="fact-value" data-i18n="factTrustValue">HTTPS-only + SHA-256</dd>
+            </div>
+          </dl>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#variants" data-i18n="ctaVariants">Variants &amp; CLI</a>
+            <a class="btn btn-secondary" href="#security" data-i18n="ctaVerify">Verify checksums</a>
+          </div>
+        </div>
+
+        <div class="terminal-card" id="install">
+          <div class="terminal-head">
+            <div class="tab-list js-only-flex" role="tablist" aria-label="Installation method" data-i18n-aria="installTabsAria">
+              <button
+                type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-release"
+                aria-selected="true"
+                aria-controls="panel-release">
+                <span data-i18n="tabRelease">One-line install</span>
+                <span class="tab-badge" data-i18n="recommended">Recommended</span>
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-clone"
+                aria-selected="false"
+                aria-controls="panel-clone"
+                tabindex="-1"
+                data-i18n="tabClone">Local clone</button>
+            </div>
+            <span class="terminal-meta">bash · Python 3.10+ stdlib</span>
+          </div>
+
+          <div class="tab-panel is-active" id="panel-release" role="tabpanel" aria-labelledby="tab-release">
+            <p class="no-js-panel-title" data-i18n="tabReleaseFull">Install from GitHub Releases (Recommended)</p>
+            <div class="code-block">
+              <div class="code-block-bar">
+                <span class="code-lang">bash</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-release">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span data-i18n="copy">Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre" tabindex="0"><code id="cmd-release">URL=https://github.com/@REPO@/releases/latest/download/install.sh
+bash &lt;(curl -fsSL "$URL")</code></pre>
+            </div>
+
+            <p class="terminal-note" data-i18n="releaseNote">
+              Pick a variant directly or preview every step with --dry-run (no filesystem changes):
+            </p>
+            <div class="code-block code-block-sub">
+              <div class="code-block-bar">
+                <span class="code-lang" data-i18n="flagsLabel">bash · direct flags</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-variants">
+                  <span data-i18n="copy">Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre" tabindex="0"><code id="cmd-variants">URL=https://github.com/@REPO@/releases/latest/download/install.sh
+bash &lt;(curl -fsSL "$URL") --mode app -y
+bash &lt;(curl -fsSL "$URL") --mode ide -y
+bash &lt;(curl -fsSL "$URL") --dry-run</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" id="panel-clone" role="tabpanel" aria-labelledby="tab-clone">
+            <p class="no-js-panel-title" data-i18n="tabCloneFull">Alternative: Install from a local clone</p>
+            <div class="code-block">
+              <div class="code-block-bar">
+                <span class="code-lang">bash</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-clone">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span data-i18n="copy">Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre" tabindex="0"><code id="cmd-clone">git clone https://github.com/@REPO@.git
+cd antigravity-fedora
+./install.sh</code></pre>
+            </div>
+            <p class="terminal-note" data-i18n="cloneNote">
+              From a user-owned, non-world-writable clone without symlinks, ./install.sh uses the local sibling antigravity-update script; otherwise it downloads and verifies the latest release asset over HTTPS.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features" aria-labelledby="features-title">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-title" id="features-title" data-i18n="featuresTitle">Engineered for Fedora Workstation &amp; Atomic</h2>
+          <p class="section-desc" data-i18n="featuresDesc">
+            A single-file Python 3.10+ standard-library CLI with thin POSIX shell shims — no third-party runtime dependencies, no root required for normal operations.
+          </p>
+        </div>
+
+        <div class="ledger">
+          <article class="ledger-row">
+            <svg class="ledger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <rect x="3" y="4" width="18" height="14" rx="2"/>
+              <path d="M8 21h8m-4-3v3"/>
+            </svg>
+            <div>
+              <h3 class="ledger-title" data-i18n="feat1Title">Zero-root &amp; Fedora Atomic native</h3>
+              <p class="ledger-desc" data-i18n="feat1Desc">Installs apps, launchers, icons, and state strictly under ~/.local and ~/.config. Works identically on Workstation, Silverblue, Kinoite, and spins without sudo or rpm-ostree layering.</p>
+            </div>
+          </article>
+
+          <article class="ledger-row">
+            <svg class="ledger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <path d="M21 3v6h-6"/>
+            </svg>
+            <div>
+              <h3 class="ledger-title" data-i18n="feat2Title">Atomic, rollback-safe swaps</h3>
+              <p class="ledger-desc" data-i18n="feat2Desc">Extracts under FileLock into a per-run staging directory inside the variant folder, verifies the binary, and switches symlinks atomically with automatic rollback on failure or SIGINT/SIGTERM.</p>
+            </div>
+          </article>
+
+          <article class="ledger-row">
+            <svg class="ledger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
+              <path d="m9 12 2 2 4-4"/>
+            </svg>
+            <div>
+              <h3 class="ledger-title" data-i18n="feat3Title">Hardened extraction &amp; transport</h3>
+              <p class="ledger-desc" data-i18n="feat3Desc">Enforces HTTPS-only transfers with downgrade blocking, checks SHA256SUMS and upstream SHA-256 or Content-Length, and streams archives through Python tarfile without external tar.</p>
+            </div>
+          </article>
+
+          <article class="ledger-row">
+            <svg class="ledger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M4 12h16M4 6h16M4 18h10"/>
+            </svg>
+            <div>
+              <h3 class="ledger-title" data-i18n="feat4Title">Desktop integration &amp; opt-in timer</h3>
+              <p class="ledger-desc" data-i18n="feat4Desc">Generates Wayland-ready .desktop launchers, high-res icons, right-click Check for Updates, -legacy coexistence for Antigravity 1.x, and a systemd timer with auto_update disabled by default.</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="variants" aria-labelledby="variants-title">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-title" id="variants-title" data-i18n="variantsTitle">Supported variants &amp; CLI</h2>
+          <p class="section-desc" data-i18n="variantsDesc">
+            Install Antigravity and Antigravity IDE independently or side by side on x86_64 and aarch64. At least 500 MiB free disk space is required before archive downloads.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="thVariant">Variant</th>
+                <th scope="col" data-i18n="thMode">CLI mode</th>
+                <th scope="col" data-i18n="thLauncher">Launcher</th>
+                <th scope="col" data-i18n="thDir">Install directory</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Antigravity</strong></td>
+                <td><code>--mode app</code> <span class="muted" data-i18n="aliasNote">(alias <code>agent</code>)</span></td>
+                <td><code>~/.local/bin/antigravity</code></td>
+                <td><code>~/.local/share/antigravity-fedora/app/</code></td>
+              </tr>
+              <tr>
+                <td><strong>Antigravity IDE</strong></td>
+                <td><code>--mode ide</code></td>
+                <td><code>~/.local/bin/antigravity-ide</code></td>
+                <td><code>~/.local/share/antigravity-fedora/ide/</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-wrap table-spaced">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="thCommand">Command</th>
+                <th scope="col" data-i18n="thPurpose">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>antigravity-update status</code></td>
+                <td data-i18n="cmdStatus">Show installed versions, paths, running PIDs, and timer state.</td>
+              </tr>
+              <tr>
+                <td><code>antigravity-update check [--json]</code></td>
+                <td data-i18n="cmdCheck">Check upstream for newer releases (human-readable or JSON).</td>
+              </tr>
+              <tr>
+                <td><code>antigravity-update update [--mode app|ide]</code></td>
+                <td data-i18n="cmdUpdate">Update all installed variants or a single variant.</td>
+              </tr>
+              <tr>
+                <td><code>antigravity-update self-update</code></td>
+                <td data-i18n="cmdSelfUpdate">Update the updater CLI itself from GitHub Releases.</td>
+              </tr>
+              <tr>
+                <td><code>antigravity-update timer enable|disable|status</code></td>
+                <td data-i18n="cmdTimer">Manage the background systemd user timer (10m boot, 6h interval).</td>
+              </tr>
+              <tr>
+                <td><code>antigravity-update config --auto-update on|off</code></td>
+                <td data-i18n="cmdConfig">Toggle opt-in automatic installation (off by default).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="security" aria-labelledby="security-title">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-title" id="security-title" data-i18n="securityTitle">Security model &amp; release verification</h2>
+          <p class="section-desc" data-i18n="securityDesc">
+            Releases are published automatically from immutable draft-first GitHub Actions pipelines with 40-hex commit SHA pins, minimal job permissions, and hash-pinned dev dependencies.
+          </p>
+        </div>
+
+        <div class="trust-layout">
+          <div class="trust-panel">
+            <h3 data-i18n="trustChainTitle">Verification guarantees</h3>
+            <ul class="trust-list">
+              <li data-i18n-html="trustItem1"><strong>Immutable GitHub Releases:</strong> remote installs fetch <code>install.sh</code>, <code>antigravity-update</code>, and <code>SHA256SUMS</code> from release tags over HTTPS, never a mutable branch.</li>
+              <li data-i18n-html="trustItem2"><strong>Bounded tarfile staging:</strong> blocks path traversal, symlink/hardlink escapes, special files, setuid/setgid bits, sparse entries, and zip-bombs inside per-variant staging (never <code>/tmp</code>).</li>
+              <li data-i18n-html="trustItem3"><strong>Strict privilege boundary:</strong> <code>sudo</code> is only offered for optional legacy <code>/opt</code> cleanup, previews exact commands first, and never runs in non-TTY environments (even with <code>--yes</code>).</li>
+            </ul>
+          </div>
+
+          <div class="trust-panel">
+            <h3 data-i18n="artifactsTitle">Direct release assets</h3>
+            <ul class="artifact-links">
+              <li>
+                <a class="artifact-link" href="https://github.com/@REPO@/releases/latest/download/install.sh">
+                  <span data-i18n="artInstall">Bootstrap installer shim</span>
+                  <code>install.sh</code>
+                </a>
+              </li>
+              <li>
+                <a class="artifact-link" href="https://github.com/@REPO@/releases/latest/download/antigravity-update">
+                  <span data-i18n="artCli">Single-file Python 3.10+ CLI</span>
+                  <code>antigravity-update</code>
+                </a>
+              </li>
+              <li>
+                <a class="artifact-link" href="https://github.com/@REPO@/releases/latest/download/SHA256SUMS">
+                  <span data-i18n="artSums">Release SHA-256 checksums</span>
+                  <code>SHA256SUMS</code>
+                </a>
+              </li>
+              <li>
+                <a class="artifact-link" id="docs-link" href="https://github.com/@REPO@#security-and-verification">
+                  <span data-i18n="artDocs">Full documentation &amp; architecture</span>
+                  <code>@REPO@</code>
+                </a>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <details class="verify-details">
+          <summary class="verify-summary">
+            <span data-i18n="verifySummary">Verify downloaded release assets independently</span>
+            <svg class="verify-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </summary>
+          <div class="verify-body">
+            <div class="code-block">
+              <div class="code-block-bar">
+                <span class="code-lang" data-i18n="verifyLabel">bash · verification</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-verify">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span data-i18n="copy">Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre" tabindex="0"><code id="cmd-verify">curl -fsSLO https://github.com/@REPO@/releases/latest/download/install.sh
+curl -fsSLO https://github.com/@REPO@/releases/latest/download/antigravity-update
+curl -fsSLO https://github.com/@REPO@/releases/latest/download/SHA256SUMS
+sha256sum -c --strict SHA256SUMS</code></pre>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section class="section" id="operations" aria-labelledby="ops-title">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-title" id="ops-title" data-i18n="opsTitle">Updates, migration &amp; clean removal</h2>
+          <p class="section-desc" data-i18n="opsDesc">
+            Background checks only notify out of the box. Legacy RPM packages are replaced cleanly without layering.
+          </p>
+        </div>
+
+        <div class="ops-grid">
+          <div class="ops-card">
+            <h3 data-i18n="opsTimerTitle">Inspect timer or migrate from RPM</h3>
+            <p data-i18n="opsTimerDesc">
+              Check background service logs or remove legacy antigravity2 / antigravity2-ide RPMs before installing into ~/.local.
+            </p>
+            <div class="code-block">
+              <div class="code-block-bar">
+                <span class="code-lang">systemd · rpm</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-timer">
+                  <span data-i18n="copy">Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre" tabindex="0"><code id="cmd-timer">journalctl --user -u antigravity-update.service -n 30 --no-pager
+# Workstation: sudo dnf remove antigravity2 antigravity2-ide
+# Atomic:      rpm-ostree uninstall antigravity2 antigravity2-ide</code></pre>
+            </div>
+          </div>
+
+          <div class="ops-card">
+            <h3 data-i18n="opsRemoveTitle">Uninstall cleanly</h3>
+            <p data-i18n="opsRemoveDesc">
+              Pass --self (or --purge) once no variants remain to also remove the CLI and its config. Profiles in ~/.config/Antigravity/ are never deleted.
+            </p>
+            <div class="code-block">
+              <div class="code-block-bar">
+                <span class="code-lang">bash</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-remove">
+                  <span data-i18n="copy">Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre" tabindex="0"><code id="cmd-remove">antigravity-update uninstall --app
+antigravity-update uninstall --ide
+antigravity-update uninstall --both --purge</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <p class="footer-disclaimer" data-i18n="disclaimer">
+        Unofficial community project maintained by snaplyze; not affiliated with or endorsed by Google. Repository scripts, tests, docs, and static portal (site/, excluding the embedded official Antigravity logo) are MIT-licensed; upstream Antigravity binaries and the official Antigravity logo remain proprietary software and trademarks of Google.
+      </p>
+      <ul class="footer-links">
+        <li><a href="https://github.com/@REPO@" data-i18n="footerRepo">Repository</a></li>
+        <li><a href="https://github.com/@REPO@/releases" data-i18n="footerReleases">Releases</a></li>
+        <li><a href="https://github.com/@REPO@/issues" data-i18n="footerIssues">Issues</a></li>
+        <li><a href="https://github.com/@REPO@/blob/main/LICENSE" data-i18n="footerLicense">License</a></li>
+      </ul>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

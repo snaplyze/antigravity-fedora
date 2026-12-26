@@ -20,3 +20,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+This license covers the antigravity-fedora scripts, tests, documentation, and
+the static portal (site/, excluding the official Antigravity logo artwork
+embedded in site/assets/favicon.svg, and excluding docs/assets/hero-*.png).
+The upstream Antigravity / Antigravity IDE binaries and the official
+Antigravity logo artwork (in site/assets/favicon.svg and
+docs/assets/hero-*.png) remain proprietary software and trademarks of Google
+and are not covered by this license.

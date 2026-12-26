@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 import re
 import stat
+import struct
 import unittest
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 if __package__:
@@ -1104,21 +1104,12 @@ class TestReadme(unittest.TestCase):
                     f"{path.name} references missing local target {target!r}",
                 )
 
-    def test_readme_svg_banners_are_valid_and_github_safe(self) -> None:
+    def test_readme_hero_banners_are_valid_pngs(self) -> None:
         banners = {
-            README_MD: ("docs/assets/banner-dark.svg", "docs/assets/banner-light.svg"),
-            README_RU_MD: ("docs/assets/banner-ru-dark.svg", "docs/assets/banner-ru-light.svg"),
+            README_MD: ("docs/assets/hero-en-dark.png", "docs/assets/hero-en-light.png"),
+            README_RU_MD: ("docs/assets/hero-ru-dark.png", "docs/assets/hero-ru-light.png"),
         }
-        forbidden_tags = {
-            "script",
-            "foreignobject",
-            "style",
-            "image",
-            "iframe",
-            "object",
-            "embed",
-        }
-        forbidden_uri_tokens = ("http://", "https://", "javascript:", "data:", "//")
+        png_magic = b"\x89PNG\r\n\x1a\n"
 
         for readme_path, rel_banners in banners.items():
             readme_targets = _extract_markdown_targets(
@@ -1127,41 +1118,14 @@ class TestReadme(unittest.TestCase):
             for rel_banner in rel_banners:
                 with self.subTest(banner=rel_banner):
                     self.assertIn(rel_banner, readme_targets)
-                    svg_path = REPO_ROOT / rel_banner
-                    self.assertTrue(svg_path.is_file(), f"Missing SVG banner: {rel_banner}")
-                    root = ET.parse(svg_path).getroot()
-                    self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
-                    self.assertTrue(root.attrib.get("width"))
-                    self.assertTrue(root.attrib.get("height"))
-                    self.assertTrue(root.attrib.get("viewBox"))
-                    for elem in root.iter():
-                        local_tag = elem.tag.rsplit("}", 1)[-1].lower()
-                        self.assertNotIn(
-                            local_tag,
-                            forbidden_tags,
-                            f"{rel_banner} contains disallowed SVG tag <{local_tag}>",
-                        )
-                        if elem.text:
-                            text_lower = elem.text.lower()
-                            for token in ("http://", "https://", "javascript:", "data:"):
-                                self.assertNotIn(
-                                    token,
-                                    text_lower,
-                                    f"{rel_banner} contains forbidden URI token {token!r} in text",
-                                )
-                        for attr, value in elem.attrib.items():
-                            local_attr = attr.rsplit("}", 1)[-1].lower()
-                            self.assertFalse(
-                                local_attr.startswith("on"),
-                                f"{rel_banner} contains inline event handler {attr!r}",
-                            )
-                            val_lower = value.lower()
-                            for token in forbidden_uri_tokens:
-                                self.assertNotIn(
-                                    token,
-                                    val_lower,
-                                    f"{rel_banner} contains disallowed URI token {token!r} in {attr!r}",
-                                )
+                    png_path = REPO_ROOT / rel_banner
+                    self.assertTrue(png_path.is_file(), f"Missing hero PNG banner: {rel_banner}")
+                    data = png_path.read_bytes()
+                    self.assertGreaterEqual(len(data), 24, f"{rel_banner} is truncated")
+                    self.assertEqual(data[:8], png_magic, f"{rel_banner} is not a PNG file")
+                    self.assertEqual(data[12:16], b"IHDR", f"{rel_banner} missing IHDR chunk")
+                    width, height = struct.unpack(">II", data[16:24])
+                    self.assertEqual((width, height), (1280, 320), rel_banner)
 
 
 if __name__ == "__main__":
