@@ -41,6 +41,8 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         parsed = urllib.parse.urlsplit(newurl)
         if parsed.scheme.lower() != "https":
+            if fp is not None:
+                fp.close()
             raise ValueError(f"Blocked non-HTTPS redirect: {newurl}")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None and _origin(req.full_url) != _origin(newurl):

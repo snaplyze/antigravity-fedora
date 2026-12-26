@@ -1177,6 +1177,17 @@ class TestWorkflowDefinitions(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             handler.redirect_request(orig_req, None, 302, "Found", {}, "http://evil.example/x")
+        closed = {"flag": False}
+
+        class _DummyFP:
+            def close(self) -> None:
+                closed["flag"] = True
+
+        with self.assertRaises(ValueError):
+            handler.redirect_request(
+                orig_req, _DummyFP(), 302, "Found", {}, "http://evil.example/x"
+            )
+        self.assertTrue(closed["flag"])
         cross_req = handler.redirect_request(
             orig_req, None, 302, "Found", {}, "https://other.example/x"
         )
