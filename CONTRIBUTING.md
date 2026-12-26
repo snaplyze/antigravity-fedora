@@ -42,7 +42,7 @@ make check
 The individual commands are:
 
 ```bash
-python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py .github/scripts/auto-release.py
+python3 -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py .github/scripts/auto-release.py .github/scripts/build-site.py
 ruff check .
 shellcheck -S info install.sh uninstall.sh
 bash -n install.sh uninstall.sh

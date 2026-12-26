@@ -5,7 +5,7 @@ PYTHON ?= python3
 check: lint test
 
 compile:
-	$(PYTHON) -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py .github/scripts/auto-release.py
+	$(PYTHON) -m py_compile antigravity-update .github/scripts/upstream-smoke-test.py .github/scripts/auto-release.py .github/scripts/build-site.py
 
 lint: compile
 	ruff check .
