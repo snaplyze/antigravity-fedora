@@ -326,7 +326,11 @@ class FileLock:
             except OSError as exc:
                 raise UpdaterError(f"Failed to open lock {self.lock_path}: {exc}") from exc
             try:
-                fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                fd = os.open(
+                    self.lock_path,
+                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
             except FileNotFoundError as exc:
                 if not self.lock_path.parent.exists():
                     continue
@@ -824,7 +828,18 @@ def download_and_verify(
 
         limit = expected_length if expected_length is not None else max_bytes
         try:
-            with open(dest_path, "wb") as out:
+            fd = os.open(
+                dest_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                out = os.fdopen(fd, "wb")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+            with out:
                 while True:
                     to_read = min(DOWNLOAD_CHUNK_SIZE, limit - bytes_written + 1)
                     chunk = resp.read(to_read)
@@ -1147,7 +1162,7 @@ def extract_tarball(
                             f"Archive {archive_name} exceeds maximum member count ({max_members})"
                         )
 
-                    if getattr(member, "sparse", None):
+                    if member.issparse() or getattr(member, "sparse", None) is not None:
                         raise UpdaterError(
                             f"Unsupported sparse tar member in archive {archive_name}: {member.name!r}"
                         )
@@ -1393,7 +1408,14 @@ def _find_asar_file(
 
 def _read_bounded_file(path: Path, max_bytes: int, label: str) -> bytes:
     try:
-        with open(path, "rb") as fh:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fh = os.fdopen(fd, "rb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with fh:
             if os.fstat(fh.fileno()).st_size > max_bytes:
                 raise UpdaterError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
             data = fh.read(max_bytes + 1)
@@ -2241,8 +2263,8 @@ def _migrate_legacy_user_pixmap(
     if needs_copy:
         for src in existing:
             try:
-                data = src.read_bytes()
-            except OSError:
+                data = _read_bounded_file(src, MAX_ICON_BYTES, f"legacy pixmap {src}")
+            except UpdaterError:
                 continue
             if data.startswith(PNG_MAGIC):
                 atomic_write_bytes(target_icon, data, mode=0o644)

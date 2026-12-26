@@ -1333,13 +1333,20 @@ class TestLegacyUserUpgradeAndPixmapMigration(BaseMigrationTestCase):
             (False, False),
         )
 
-        # 3. _migrate_legacy_user_pixmap returns (False, False) when source read fails and nothing to unlink
+        # 3. _migrate_legacy_user_pixmap returns (False, False) when source read fails (or is oversized) and nothing to unlink
         self.paths.icon_path("app").unlink()
-        with mock.patch.object(Path, "read_bytes", side_effect=OSError("io fail")):
+        with mock.patch.object(cli.os, "open", side_effect=OSError("io fail")):
             self.assertEqual(
                 cli._migrate_legacy_user_pixmap("app", self.paths, out=io.StringIO()),
                 (False, False),
             )
+        with open(shared_pixmap, "wb") as fh:
+            fh.truncate(cli.MAX_ICON_BYTES + 1)
+        self.assertEqual(
+            cli._migrate_legacy_user_pixmap("app", self.paths, out=io.StringIO()),
+            (False, False),
+        )
+        shared_pixmap.write_bytes(FAKE_PNG)
         cli._remove_path(legacy_ide)
 
         # 4. _has_installed_variant returns True for a dangling current symlink without version.txt

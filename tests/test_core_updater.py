@@ -1050,6 +1050,65 @@ class TestDownloadIntegrityAndStaging(BaseUpdaterTestCase):
             cli.extract_tarball(sparse_tgz, self.root / "out-sparse")
         self.assertIn("sparse tar member", str(ctx_sparse.exception))
 
+        # 5b. Empty-map PAX sparse 1.0 header raises UpdaterError (issparse() == True, sparse == [])
+        pax_sparse_tgz = self.root / "pax-empty-sparse.tar.gz"
+        raw_tar = io.BytesIO()
+        with tarfile.open(fileobj=raw_tar, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            ti = tarfile.TarInfo("app/placeholder")
+            ti.size = 512
+            ti.pax_headers = {
+                "GNU.sparse.major": "1",
+                "GNU.sparse.minor": "0",
+                "GNU.sparse.name": "app/Antigravity",
+                "GNU.sparse.realsize": "16",
+            }
+            payload = b"0\n".ljust(512, b"\x00")
+            tf.addfile(ti, io.BytesIO(payload))
+        with gzip.open(pax_sparse_tgz, "wb") as gz:
+            gz.write(raw_tar.getvalue())
+        with self.assertRaises(cli.UpdaterError) as ctx_pax_sparse:
+            cli.extract_tarball(pax_sparse_tgz, self.root / "out-pax-sparse")
+        self.assertIn("sparse tar member", str(ctx_pax_sparse.exception))
+
+        # 5c. _read_bounded_file, FileLock, and download_and_verify refuse symlinks (O_NOFOLLOW)
+        real_file = self.root / "real-target"
+        real_file.write_bytes(b"data")
+        sym_read = self.root / "sym-read"
+        sym_read.symlink_to(real_file)
+        with self.assertRaises(cli.UpdaterError):
+            cli._read_bounded_file(sym_read, 1024, "test file")
+
+        # Directory passed to _read_bounded_file raises UpdaterError and does not leak fd
+        dir_read = self.root / "dir-read"
+        dir_read.mkdir()
+        fds_before = set(os.listdir("/proc/self/fd"))
+        with self.assertRaises(cli.UpdaterError):
+            cli._read_bounded_file(dir_read, 1024, "test dir")
+        self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before)
+
+        # Failed os.fdopen in download_and_verify closes raw fd without leaking
+        sym_url = "https://example.test/archive.tar.gz"
+        sym_opener, _ = make_router({sym_url: (b"abc", {"Content-Length": "3"})})
+        fdopen_dest = self.root / "fdopen-dest"
+        fds_dl_before = set(os.listdir("/proc/self/fd"))
+        with (
+            mock.patch.object(cli.os, "fdopen", side_effect=OSError("fdopen failed")),
+            self.assertRaises(cli.UpdaterError),
+        ):
+            cli.download_and_verify(sym_url, fdopen_dest, urlopen=sym_opener)
+        self.assertEqual(set(os.listdir("/proc/self/fd")), fds_dl_before)
+
+        sym_lock = self.root / "sym-lock"
+        sym_lock.symlink_to(real_file)
+        with self.assertRaises(cli.UpdaterError), cli.FileLock(sym_lock):
+            pass
+
+        sym_dest = self.root / "sym-dest"
+        sym_dest.symlink_to(real_file)
+        with self.assertRaises(cli.UpdaterError):
+            cli.download_and_verify(sym_url, sym_dest, urlopen=sym_opener)
+        self.assertEqual(real_file.read_bytes(), b"data")
+
         # 6. Backward seek on _BoundedTarStream is rejected
         bstream = cli._BoundedTarStream(
             io.BytesIO(b"0123456789"),
